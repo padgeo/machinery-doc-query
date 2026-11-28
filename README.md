@@ -1,5 +1,52 @@
 # machinery-doc-query
 
+Search machinery manuals in plain language. `ingest` reads a folder of PDFs into a local Qdrant database, and `query` answers a question with the steps of the procedure, the warnings that belong to each step and the pages they come from.
+
+## Asking a question
+
+Settings come from the environment or a `.env` file (see `.env.example`), or from the command line. Ingest the manuals once, then ask:
+
+```bash
+machinery-doc-query ingest --input-dir ./manuals
+machinery-doc-query query "How do I drain the boiler?"
+```
+
+The answer looks like this:
+
+```text
+Drain the boiler.
+
+1. Open the drain valve. [1]
+   WARNING: Scalding water may discharge.
+2. Close the drain valve again. [1, 2]
+3. Check the seal. [no source]
+
+Sources:
+[1] boiler_x200_manual.pdf, page 3
+[2] pump_y50_manual.pdf, page 1
+```
+
+- **Steps and sources.** The numbers in brackets point at the `Sources:` list, which holds only the pages the answer cites, in the order they are first cited. `[no source]` marks a step the model could not back with a passage: check it against the manual before you follow it.
+- **Warnings stay with their step.** The model is asked to copy every WARNING, CAUTION and DANGER that applies to a step into that step, word for word. The program checks that it did: a warning that stands in a passage a step cites, and that no step citing that passage carries, is added to the first step that cites it, in the manual's own words.
+- **Only the manuals are used.** The model sees the passages that were found (`--top-k`, 5 by default) and is told not to answer from anything else. When they do not cover the question, the answer is `Unable to answer: ...` with the reason, and the exit code is 0. When nothing was found at all, the model is not asked.
+- **Exit codes.** 0 for an answer or an `Unable to answer`. 1 for an error: Qdrant not reachable, a model that refuses, a request that fails, a reply that does not follow the schema. 2 for a usage error such as `--top-k 0`.
+
+### Options
+
+| Option | What it does |
+|---|---|
+| `--top-k N` | How many passages are retrieved and sent to the model (default 5). |
+| `--retrieval-only` | Prints the ranked passages instead of an answer, and makes no chat request. For debugging, and to see what was retrieved. |
+| `--provider-kind hash` | The offline test provider. It has no chat model, so `query` prints the ranked passages and adds a one-line note on stderr. Use the same provider for `ingest` and `query`. |
+
+The chat deployment is set with `--chat-deployment` (`AZURE_OPENAI_CHAT_DEPLOYMENT`). It has to support structured outputs (`gpt-4o` 2024-08-06 or newer, `gpt-4.1` or the `gpt-5` family) and the API version has to be `2024-08-01-preview` or newer, which is the default. The request timeout and the number of attempts (`--request-timeout-secs`, `--max-attempts`) apply to chat requests as well as to embeddings. `--help` and `doctor` never show the keys, even when they are set in the environment.
+
+### Limits of the answers
+
+- The warning check finds a warning by its label at the start of a line: WARNING, CAUTION or DANGER, in capitals or followed by a colon. A label after a bullet or a number (`• WARNING:`), or in the middle of a line, is not seen, and neither are other labels such as NOTE.
+- A warning the model paraphrased counts as left out, so the manual's wording is added after it.
+- A model can cite the wrong passage. The program drops numbers that point at no passage (a step left with none is marked `[no source]`), but it cannot tell whether a number that points at a passage is the right one.
+
 ## Scaling and roadmap
 
 ### How ingestion scales today
@@ -16,7 +63,7 @@
 - Re-running `ingest` embeds already-ingested files again (embeddings cost money). There is no skip-unchanged logic yet.
 - If a document gets shorter, or the chunk settings change, points from the previous run can stay in the collection. `ingest --recreate-collection` rebuilds it.
 - No OCR: PDFs without a text layer (scans) are skipped and reported.
-- `--provider-kind hash` (`EMBEDDING_PROVIDER=hash`) runs the pipeline without an Azure key, but its vectors carry no meaning, so searching a collection built with it gives meaningless results.
+- `--provider-kind hash` (`EMBEDDING_PROVIDER=hash`) runs the pipeline without an Azure key, but its vectors carry no meaning, so searching a collection built with it gives meaningless results, and `query` has no chat model to ask.
 
 ### Roadmap
 

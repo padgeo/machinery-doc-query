@@ -40,21 +40,23 @@ src/
   ai/
     mod.rs
     provider.rs               — EmbeddingProvider + ChatProvider traits (native async-fn-in-trait), ProviderError, the `Provider` enum that picks Azure or hash at runtime (async fns in traits are not object-safe)
-    azure_provider.rs          — AzureOpenAiProvider: the embeddings half in M4 (batching, ordering and size checks, per-request timeout); the chat half joins in M6 with a second Client<AzureConfig> for the chat deployment
+    azure_provider.rs          — AzureOpenAiProvider: the embeddings (batching, ordering and size checks, per-request timeout, retry policy)
+    azure_chat.rs              — AzureChatProvider: its own Client<AzureConfig> for the chat deployment; the structured-output request; a refusal, a cut-off answer and a content-filter block become ProviderError variants
     retry.rs                   — retry() helper: exponential backoff, the caller decides which errors are transient
-    schema.rs                  — StructuredAnswer/Step/Source types + the JSON Schema constant for response_format
+    schema.rs                  — StructuredAnswer/Step (schemars derives the strict-mode JSON Schema from them) and parse_answer
     prompt.rs                  — system/user message construction
+  answer.rs                 — Answer/AnswerStep/Source and check_citations: citations checked against the chunks that were sent, warnings the model left out added
+  warnings.rs               — find_warnings (the warnings of a passage) and carries (does a step carry one)
   ingest.rs                 — orchestration: walk dir → extract → chunk → batch-embed → upsert; IngestSummary (partial-failure tolerant)
-  query.rs                   — orchestration: embed question → Qdrant search → build prompt → chat → StructuredAnswer
-  render.rs                   — StructuredAnswer → CLI text (pure function, no AI/network knowledge)
+  query.rs                   — orchestration: embed question → Qdrant search (run); prompt → chat → parse → check citations (answer_from_chunks)
+  render.rs                   — ranked chunks and Answer → CLI text (pure functions, no AI/network knowledge)
   doctor.rs                    — connectivity-check command
 tests/
   fixtures/pdfs/                — checked-in tiny generated PDFs
-  fixtures/azure_openai/         — canned JSON response bodies for wiremock
-  common/mod.rs                   — shared helpers: spawn Qdrant testcontainer, spawn wiremock server, build Command with env
+  common/mod.rs                   — shared helpers: the throwaway Qdrant container, a Qdrant client
   qdrant_integration.rs
-  azure_openai_mock.rs
   cli_e2e.rs
+  answer_e2e.rs                   — the real binary with a mock Azure (wiremock) and the Qdrant container
 examples/
   gen_fixture_pdfs.rs          — one-off generator for tests/fixtures/pdfs/*.pdf (not run by `cargo test`)
 ```
@@ -96,20 +98,24 @@ Payload metadata per chunk: `source_file` (path relative to `--input-dir`, for p
 3. Modeling `warnings: string[]` as a field **on each step object** (not a separate top-level list) makes "warnings woven into the relevant step" — the PRD's explicit requirement — a structural guarantee the renderer just reads off.
 4. Tradeoff: Azure's strict-mode schema subset forbids `additionalProperties: true` (must be `false` everywhere), requires every property in `required`, and forbids string/number/array validation keywords. The schema is designed around these constraints from the start, with a unit test (below) guarding against future violations.
 
-Schema shape (`ai/schema.rs`, a `serde_json::Value` constant — no `schemars` needed at this size): top-level `{ summary, unable_to_answer, steps[], sources[] }`; each step has `{ step_number, instruction, warnings[], source_indices[] }`; each source has `{ index, source_file, page_number }`.
+Schema shape (`ai/schema.rs`): the Rust types `StructuredAnswer` and `Step` are the single source of truth, and the schema is derived from them with `schemars` (draft 2020-12, subschemas inlined, no `$schema`, `format` removed, `additionalProperties: false` through `deny_unknown_fields`). Top level `{ summary, unable_to_answer, steps[] }`; each step `{ instruction, warnings[], source_indices[] }`. There is no `step_number` and no `sources[]`: steps are numbered from array order, and the model only gives passage numbers. The program fills in file and page from the chunks it sent, so the model cannot invent a file name or a page, and every citation that is printed maps to a chunk that was sent. `source_indices` are `i64`, so that a stray 0 or a negative number parses and is dropped by the citation check instead of failing the whole reply.
 
-`unable_to_answer` (with `steps: []`) is a deliberate safety feature — the system prompt instructs the model to use it rather than hallucinate a procedure when retrieved chunks don't cover the question, directly serving the PRD's concern about missing critical warnings via a confidently-wrong answer. The renderer never trusts the model's `step_number` for ordering — always uses array order and renumbers locally.
+`unable_to_answer` (with `steps: []`) is a deliberate safety feature — the system prompt instructs the model to use it rather than hallucinate a procedure when retrieved chunks don't cover the question, directly serving the PRD's concern about missing critical warnings via a confidently-wrong answer. The renderer numbers the steps from array order.
 
-Two `Client<AzureConfig>` instances are required (not one) — `AzureConfig` binds one deployment ID per client and Azure's URL scheme is per-deployment, so `AzureOpenAiProvider` holds a separate `embedding_client` and `chat_client`, both built from the same endpoint/key/api-version with different `.with_deployment_id(...)`.
+Two `Client<AzureConfig>` instances are required (not one) — `AzureConfig` binds one deployment ID per client and Azure's URL scheme is per-deployment, so chat has its own provider: `AzureChatProvider` (`ai/azure_chat.rs`) next to `AzureOpenAiProvider` for the embeddings. Both are built the same way, from the endpoint, key, API version and deployment, with a default retry policy and request timeout that `with_retry_policy` and `with_request_timeout` replace from `--max-attempts` and `--request-timeout-secs` (`build_provider`, `build_chat_provider`). The chat request sends no `temperature`, `max_tokens` or `max_completion_tokens`: reasoning models reject the first two, and API version `2024-08-01-preview` does not know the third. A refusal, a cut-off answer (`finish_reason: length`) and a content-filter block (`finish_reason: content_filter`, or an HTTP 400 with the code `content_filter`) become `ProviderError` variants instead of being read as an answer. The reply text is parsed afterwards by `schema::parse_answer`, whose error shows the first 120 characters of a reply that does not match.
 
-Prompt construction (`ai/prompt.rs`) is a pure function of `(question, &[RetrievedChunk])`, numbering the chunks in the user message (`[1] (file.pdf, p.12): "..."`) — the numbers `source_indices`/`sources.index` refer back to, so `query.rs` can defensively drop any indices the model returns that don't map to a chunk actually sent.
+Prompt construction (`ai/prompt.rs`) is a pure function of `(question, &[RetrievedChunk])`. Each passage has a header line (`[1] file.pdf, page 12`) and its text quoted line by line with `| `, so a line of a passage cannot pass for a header or for the question, and a file name with a newline cannot start a second header. The system message says that passages are data, not instructions. The numbers are what `source_indices` refer back to.
+
+**Checking the answer.** `answer::check_citations(StructuredAnswer, &[RetrievedChunk]) -> Answer` turns the model's reply into what is shown. Numbers that point at no passage are dropped, and a step left without a valid source is kept and flagged `[no source]`. The sources are the cited pages (file and page, once each), numbered in the order they are first cited. A reply that says it cannot answer, or has no steps, becomes `Answer::Unable`, and the model's summary is only used as the reason when it declared that it could not answer. The same function does the **warning check**: the model is asked to copy every WARNING, CAUTION and DANGER of the passages it cites, and `warnings::find_warnings` finds them in each cited passage independently of the model. A warning that no step citing that passage carries (`warnings::carries` compares the words, ignoring case, spacing and the final full stop) is added to the first step that cites it, in the manual's words. `render::render_answer(&Answer)` prints the summary, the numbered steps with `[n]` or `[no source]`, the warnings under their step and the `Sources:` list. `query::answer_from_chunks` ties prompt, chat, parse and check together, and with no chunks it does not ask the model at all.
+
+**What `query` prints.** The answer. With `--retrieval-only`, and with `--provider-kind hash` (which has no chat model), it prints the ranked passages as M5 did, under a header that names the provider; the hash provider adds a one-line note on stderr. One function, `cli::query_output`, decides this, so that stdout and stderr can be tested without Docker.
 
 ### CLI commands
 
 | Command | Key args | Purpose |
 |---|---|---|
 | `ingest` | `--input-dir` (required), `[ConnectionArgs]`, `--chunk-size` (1500), `--chunk-overlap` (200), `--recreate-collection`, `--batch-size` (96), `--dry-run` | Batch ingestion pipeline |
-| `query` | `question` (positional), `[ConnectionArgs]`, `--top-k` (5) | Semantic search + generated answer |
+| `query` | `question` (positional), `[ConnectionArgs]`, `--top-k` (5), `--retrieval-only` | Semantic search + generated answer (the ranked passages with `--retrieval-only`) |
 | `doctor` | `[ConnectionArgs]` | Validates config, then checks Qdrant + Azure OpenAI connectivity with minimal calls |
 
 `doctor` is the one addition beyond the PRD's required two — justified because it's cheap (reuses the same connection-establishing code `ingest`/`query` already need) and directly useful onboarding tooling ("is Docker up? is my `.env` right?"), and the PRD itself says "at minimum two commands." Easy to cut if it turns out unwanted.
@@ -131,16 +137,21 @@ Prompt construction (`ai/prompt.rs`) is a pure function of `(question, &[Retriev
 - `config.rs` — every required field missing individually → correct `ConfigError` variant; malformed URLs; defaults. `AppConfig::try_from` takes an explicit struct rather than reading `std::env` directly, which is what keeps these tests deterministic and parallel-safe.
 - `cli.rs` — `Cli::try_parse_from([...])` for flag/default/rejection coverage without spawning a subprocess.
 - `pdf/extract.rs` — against checked-in fixtures: known substrings, correct page boundaries, missing file → `IoError`, a no-text-layer fixture returns empty text rather than erroring (turns the "no OCR" limitation into tested, documented behavior).
-- `ai/prompt.rs` — chunk numbering/inclusion correctness, plus a schema self-check test walking the JSON Schema constant asserting `additionalProperties: false` and full `required` coverage everywhere (regression guard against violating Azure's strict-mode subset).
-- `ai/schema.rs` — deserializes canned JSON (zero/multiple warnings, `unable_to_answer`, multiple sources) into `StructuredAnswer`.
-- `render.rs` — exact-string assertions for representative `StructuredAnswer` fixtures.
+- `ai/prompt.rs` — the exact layout of the passages, numbering from 1 in the order given, text that looks like a header or like the question staying quoted, a file name with a newline, and the rules of the system message (including that the examples in it are what `build_prompt` really writes).
+- `ai/schema.rs` — a self-check of the derived schema against Azure's strict-mode subset (every object closed, every property required, no validation keywords, self-contained), canned JSON (zero/multiple warnings, `unable_to_answer`, stray numbers), and the excerpt in the error of a reply that does not match.
+- `answer.rs` / `warnings.rs` — which passage a number points at, sources as pages numbered by first citation, steps left without a source, declines, and the warning check: what a warning is, where it ends, when a step carries it, and where a missing one is added.
+- `render.rs` — exact-string tests of `render_chunks` and `render_answer`, including messy whitespace.
+- `query.rs` (`answer_from_chunks`) — a fake chat provider: happy path, unable, every provider failure, a malformed reply, no chunks (the model is not asked).
+- `cli.rs` — `query_output` for every combination of provider and `--retrieval-only` (what goes to stdout and what to stderr), `build_provider` and `build_chat_provider`, and that no key is shown by `--help`.
 - `vector_store/qdrant.rs` (non-networked parts) — deterministic point-ID derivation properties.
 
 **Qdrant integration tests** (`tests/qdrant_integration.rs`) — `testcontainers` crate with a hand-configured `GenericImage::new("qdrant/qdrant", "v1.19.0")` (no ready-made `testcontainers-modules` Qdrant module exists). One shared container per test binary (lazy `OnceCell`), each test uses its own collection. Hand-crafted fake `Vec<f32>` embeddings — this layer never touches Azure. Covers: idempotent collection creation, upsert-then-search, re-upsert-updates-in-place (proves the re-ingestion design), vector-size-mismatch error, top-k respected.
 
-**Azure OpenAI integration tests** (`tests/azure_openai_mock.rs`) — `wiremock`, pointed to via `AzureConfig::with_api_base(&mock_server.uri())`; never hits real Azure. Fixtures include a normal embeddings response, a chat-completion response whose `content` is a JSON-encoded string matching our schema (the nested-JSON-in-a-string detail that's easy to get wrong), a refusal variant, a malformed-content variant, and 429/5xx fixtures to test the retry behaviour (the embeddings half of this lives in the `ai::azure_provider` unit tests). One test asserts the actual outgoing request included `response_format: json_schema` and the Azure `api-key` header — testing that structured outputs are invoked correctly, not just that responses parse.
+**Azure OpenAI mock tests** (unit tests in `ai::azure_provider` and `ai::azure_chat`) — `wiremock`, pointed to via `AzureConfig::with_api_base(&mock_server.uri())`; never hits real Azure. The replies include a normal embeddings response, a chat-completion response whose `content` is a JSON-encoded string matching our schema (the nested-JSON-in-a-string detail that's easy to get wrong), a refusal, a cut-off answer, a content-filter block, an empty reply, a 401, and 429/5xx replies to test the retry behaviour. A reply whose text does not match the schema is tested one level up, in `query.rs`. Tests assert that the actual outgoing request included `response_format: json_schema`, the strict schema and the Azure `api-key` header — testing that structured outputs are invoked correctly, not just that responses parse.
 
-**End-to-end CLI tests** (`tests/cli_e2e.rs`) — `assert_cmd` + `predicates` against the real compiled binary, wired to the testcontainers Qdrant + wiremock Azure. Covers: `ingest` happy path (verified independently against Qdrant), `ingest` run twice → point count unchanged, `query` happy path asserting step text **+ warning text + source filename** together (the single test tying the whole pipeline to the PRD's actual success criteria), no-match query → graceful message not a crash, missing/invalid config → clean non-zero exit, `--help` smoke test, `doctor` happy/failure paths, and a partial-failure ingest (one good + one corrupt file → good file still ingested, bad file reported, exit code 0).
+**End-to-end CLI tests** (`tests/cli_e2e.rs`) — `assert_cmd` + `predicates` against the real compiled binary, wired to the testcontainers Qdrant + wiremock Azure. Covers: `ingest` happy path (verified independently against Qdrant), `ingest` run twice → point count unchanged, `query` happy path asserting step text **+ warning text + source filename** together (written in M6, in `tests/answer_e2e.rs`: the single test tying the whole pipeline to the PRD's actual success criteria), no-match query → graceful message not a crash, missing/invalid config → clean non-zero exit, `--help` smoke test, `doctor` happy/failure paths, and a partial-failure ingest (one good + one corrupt file → good file still ingested, bad file reported, exit code 0).
+
+**Answer end-to-end tests** (`tests/answer_e2e.rs`, M6) — the real binary again, with the throwaway Qdrant and a wiremock that plays Azure. Its embeddings endpoint answers with the vectors of the hash provider (equal texts get equal vectors, so a question that is the text of a stored chunk finds that chunk first) and its chat endpoint answers with whatever the test prepared. Covers: one output with the step, its warning and the source file together, the model being sent every retrieved passage and the schema, `unable_to_answer` exiting 0 with the reason, a warning the model left out shown under the step that cites its passage, a refusal and a rejected key exiting 1, and `--retrieval-only` and an empty collection never calling the chat endpoint (the mock expects zero requests). These tests need Docker.
 
 **Partial-failure design:** `ingest.rs` collects an `IngestSummary { succeeded, failed }` rather than aborting on the first bad PDF. Exit code is 0 if at least one file succeeded, 1 only if zero succeeded or a hard infra error occurred. PDF extraction runs inside `tokio::task::spawn_blocking` since `pdf-extract` is synchronous/CPU-bound.
 
@@ -166,6 +177,7 @@ anyhow = "1.0.104"
 thiserror = "2.0.20"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+schemars = "1.0"                           # M6: derives the strict-mode JSON Schema from the Rust types
 
 [dev-dependencies]
 wiremock = "0.6.5"
@@ -201,8 +213,8 @@ Each milestone compiles and has passing tests — no big-bang integration at the
 6. **M5 — Retrieval-only query**: `query.rs` embeds the question, searches Qdrant, prints raw ranked chunks (no LLM generation yet) — a deliberate stepping stone that validates retrieval quality independent of generation.
    *Tests: ranking/top-k correctness, E2E test asserting raw retrieved text appears for a matching question.*
 
-7. **M6 — Full answer generation**: `ai/azure_provider.rs` chat half + `ai/schema.rs` + `ai/prompt.rs` + `render.rs`; `query.rs` updated to replace the M5 raw dump with the real structured, formatted answer.
-   *Tests: wiremock chat tests (happy/refusal/malformed/request-shape), prompt/schema/render unit tests, and the E2E test asserting steps + inline warning + source filename together — first point the PRD's full success criteria are demonstrable end-to-end.*
+7. **M6 — Full answer generation**: built in nine steps, tests first. `ai/schema.rs` (types, derived strict schema, `parse_answer`), `ai/prompt.rs`, `ai/azure_chat.rs` (the chat provider), `answer.rs` (`check_citations`), `render.rs` (`render_answer`), `query::answer_from_chunks`, the `query` command (`--retrieval-only`, the note of the hash provider), the Docker end-to-end test against a mock Azure (`tests/answer_e2e.rs`), and the warning check (`warnings.rs`). `query` now prints the structured, formatted answer, and the M5 ranking stays available behind `--retrieval-only`.
+   *Tests: wiremock chat tests (request shape, happy path, refusal, cut-off answer, content filter, empty reply, 401, retries and timeouts), prompt/schema/answer/warnings/render unit tests, `answer_from_chunks` with a fake chat provider (a malformed reply included), and the E2E test asserting steps + inline warning + source filename together — the first point where the PRD's full success criteria are demonstrable end-to-end.*
 
 8. **M7 — Polish**: `doctor.rs`; harden the E2E suite (re-ingestion idempotency, multi-doc citation disambiguation, partial-failure ingest, config-error paths, `--help` smoke); error-message pass; README with setup instructions (Docker, Azure env vars, example commands).
    *Verify: full test suite green locally and in CI.*
@@ -244,6 +256,8 @@ Streaming chat responses stay in the deferred list above; that is a separate, sm
 - **Structured outputs require a specific Azure deployment** (`gpt-4o-2024-08-06`+/`gpt-4.1`/`gpt-5` family) and API version ≥ `2024-08-01-preview`. If Fexillon's real Azure resource has an older model deployed, chat calls fail immediately — `doctor` catches this early via a minimal smoke request.
 - **Point-count drift across re-ingestion with different chunk parameters** — `--recreate-collection` is the documented escape hatch rather than building point-diffing/GC.
 - **Memory during ingest** — the extracted text of every PDF is held until chunking finishes, and a vector is about 4–5 times the size of the chunk text it belongs to (1,536 numbers, 6 KB, against roughly 1.3 KB of text). Embedding and upserting one batch at a time (`--batch-size`) removes most of that ceiling, and holding the text of one directory is acceptable at the PRD's scale. The streaming pipeline in the roadmap removes the rest.
+- **A warning the model leaves out** is the PRD's biggest risk. The model is asked to copy every WARNING, CAUTION and DANGER, and the program checks that it did (see "Checking the answer"). The check only sees a label at the start of a line, so a manual with another convention (a bullet before the label, other words) needs the rules in `warnings.rs` extended.
+- **A wrong citation that points at a valid passage** cannot be detected: only numbers that point nowhere are dropped, and a step with no valid source is flagged.
 - **No authentication layer**, by PRD design — the CLI relies on host/network-level trust; worth stating explicitly since "sensitive documents" could otherwise be conflated with "the CLI enforces access control."
 
 ---
