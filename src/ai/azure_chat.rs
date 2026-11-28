@@ -265,6 +265,8 @@ mod tests {
             qdrant_api_key: None,
             qdrant_collection: "machinery_docs".to_string(),
             embedding_dimensions: 1536,
+            max_attempts: 10,
+            request_timeout: Duration::from_mins(2),
         }
     }
 

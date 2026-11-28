@@ -44,7 +44,7 @@ fn fixtures_dir() -> PathBuf {
 
 // The vectors of the hash provider. It never waits for anything, so one poll is enough, and
 // a mock cannot block on a future anyway.
-fn embed_now(texts: &[String]) -> Vec<Vec<f32>> {
+fn embed_now(texts: &[&str]) -> Vec<Vec<f32>> {
     let provider = HashProvider {
         dimensions: HASH_SIZE,
     };
@@ -64,12 +64,12 @@ struct HashEmbeddings;
 impl Respond for HashEmbeddings {
     fn respond(&self, request: &Request) -> ResponseTemplate {
         let body: Value = request.body_json().expect("the request body is JSON");
-        let texts: Vec<String> = match &body["input"] {
-            Value::String(text) => vec![text.clone()],
+        let texts: Vec<&str> = match &body["input"] {
+            Value::String(text) => vec![text.as_str()],
             Value::Array(texts) => texts
                 .iter()
-                .map(|text| text.as_str().expect("an input is a text").to_owned())
-                .collect(),
+                .map(|text| text.as_str().expect("an input is a text"))
+                .collect::<Vec<_>>(),
             other => panic!("unexpected input: {other}"),
         };
         let data: Vec<Value> = embed_now(&texts)
