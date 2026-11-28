@@ -152,7 +152,8 @@ pub struct ConnectionArgs {
     /// vectors from different providers cannot be compared.
     #[arg(long, env = "EMBEDDING_PROVIDER", value_enum, default_value_t = ProviderKind::Azure)]
     pub provider_kind: ProviderKind,
-    /// Seconds one embedding request may take before it counts as timed out (azure provider)
+    /// Seconds one request to Azure OpenAI, for embeddings or for an answer, may take before it
+    /// counts as timed out (azure provider)
     #[arg(
         long,
         env = "EMBEDDING_REQUEST_TIMEOUT_SECS",
@@ -160,7 +161,8 @@ pub struct ConnectionArgs {
         value_parser = clap::value_parser!(u64).range(1..)
     )]
     pub request_timeout_secs: u64,
-    /// How many times a timed out or dropped embedding request is tried (azure provider)
+    /// How many times a timed out or dropped request to Azure OpenAI, for embeddings or for an
+    /// answer, is tried (azure provider)
     #[arg(
         long,
         env = "EMBEDDING_MAX_ATTEMPTS",
