@@ -13,13 +13,11 @@ use async_openai::{
 use serde_json::Value;
 use tokio::time::{error::Elapsed, timeout};
 
-use crate::{
-    ai::{
-        prompt::Prompt,
-        provider::{ChatProvider, ProviderError},
-        retry::{RetryPolicy, retry},
-    },
-    config::AppConfig,
+use crate::ai::{
+    azure_provider::DEFAULT_REQUEST_TIMEOUT,
+    prompt::Prompt,
+    provider::{ChatProvider, ProviderError},
+    retry::{RetryPolicy, retry},
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -30,25 +28,6 @@ enum RequestError {
     Api(OpenAIError),
 }
 
-pub struct AzureChatSettings {
-    endpoint: String,
-    api_key: String,
-    api_version: String,
-    deployment: String,
-}
-
-// TODO: Change when PR6 is merged
-impl From<&AppConfig> for AzureChatSettings {
-    fn from(value: &AppConfig) -> Self {
-        Self {
-            endpoint: value.azure_openai_endpoint.clone(),
-            api_key: value.azure_openai_api_key.clone(),
-            api_version: value.azure_openai_api_version.clone(),
-            deployment: value.azure_openai_chat_deployment.clone(),
-        }
-    }
-}
-
 pub struct AzureChatProvider {
     client: Client<AzureConfig>,
     deployment: String,
@@ -57,32 +36,30 @@ pub struct AzureChatProvider {
 }
 
 impl AzureChatProvider {
-    // TODO: Change when PR6 is merged
-    pub fn new(settings: AzureChatSettings) -> Self {
+    pub fn new(endpoint: &str, api_key: &str, api_version: &str, deployment: String) -> Self {
         let client = Client::with_config(
             AzureConfig::new()
-                .with_api_base(settings.endpoint.trim_end_matches('/'))
-                .with_api_key(settings.api_key.as_str())
-                .with_api_version(settings.api_version.as_str())
-                .with_deployment_id(settings.deployment.as_str()),
+                .with_api_base(endpoint.trim_end_matches('/'))
+                .with_api_key(api_key)
+                .with_api_version(api_version)
+                .with_deployment_id(&deployment),
         );
         Self {
             client,
-            deployment: settings.deployment,
-            retry_policy: RetryPolicy {
-                max_attempts: 5,
-                base_delay: Duration::from_millis(2),
-                max_delay: Duration::from_secs(2),
-            },
-            request_timeout: Duration::from_mins(2),
+            deployment,
+            retry_policy: RetryPolicy::default(),
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
         }
     }
 
+    /// Replaces how often, and how long between attempts, a timed out or dropped request is
+    /// tried again.
     pub fn with_retry_policy(mut self, policy: RetryPolicy) -> Self {
         self.retry_policy = policy;
         self
     }
 
+    /// Replaces how long one request may take before it counts as timed out.
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
         self
@@ -198,7 +175,6 @@ mod tests {
 
     use rstest::rstest;
     use serde_json::json;
-    use url::Url;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{header, method, path, query_param},
@@ -216,17 +192,8 @@ mod tests {
     const ANSWER: &str =
         r#"{"summary": "Drain the boiler.", "unable_to_answer": false, "steps": []}"#;
 
-    fn settings_at(endpoint: String) -> AzureChatSettings {
-        AzureChatSettings {
-            endpoint,
-            api_key: API_KEY.to_string(),
-            api_version: API_VERSION.to_string(),
-            deployment: DEPLOYMENT.to_string(),
-        }
-    }
-
     fn provider_at(endpoint: String) -> AzureChatProvider {
-        AzureChatProvider::new(settings_at(endpoint))
+        AzureChatProvider::new(&endpoint, API_KEY, API_VERSION, DEPLOYMENT.to_string())
     }
 
     // Shrinks the waits between attempts of our own retry layer: 3 attempts, 1 ms to 5 ms
@@ -252,22 +219,6 @@ mod tests {
         provider
             .complete(&prompt(), SCHEMA_NAME, &answer_schema())
             .await
-    }
-
-    fn app_config() -> AppConfig {
-        AppConfig {
-            azure_openai_endpoint: "https://my-resource.openai.azure.com".to_string(),
-            azure_openai_api_key: "secret-key".to_string(),
-            azure_openai_api_version: "2024-08-01-preview".to_string(),
-            azure_openai_embedding_deployment: "embeddings-prod".to_string(),
-            azure_openai_chat_deployment: "chat-prod".to_string(),
-            qdrant_url: Url::parse("http://localhost:6334").unwrap(),
-            qdrant_api_key: None,
-            qdrant_collection: "machinery_docs".to_string(),
-            embedding_dimensions: 1536,
-            max_attempts: 10,
-            request_timeout: Duration::from_mins(2),
-        }
     }
 
     // A chat completion with every field the client insists on. `message` and
@@ -325,18 +276,6 @@ mod tests {
 
     async fn request_count(server: &MockServer) -> usize {
         server.received_requests().await.unwrap().len()
-    }
-
-    // ---- the settings ----
-
-    #[test]
-    fn settings_use_the_chat_deployment_not_the_embedding_one() {
-        let settings = AzureChatSettings::from(&app_config());
-
-        assert_eq!(settings.endpoint, "https://my-resource.openai.azure.com");
-        assert_eq!(settings.api_key, "secret-key");
-        assert_eq!(settings.api_version, "2024-08-01-preview");
-        assert_eq!(settings.deployment, "chat-prod");
     }
 
     // ---- what is sent ----
@@ -592,12 +531,14 @@ mod tests {
     #[tokio::test]
     async fn the_api_key_never_appears_in_an_error() {
         let server = server_replying(api_error(401, "401", "Access denied")).await;
-        let settings = AzureChatSettings {
-            api_key: "very-secret-key".to_string(),
-            ..settings_at(server.uri())
-        };
+        let provider = AzureChatProvider::new(
+            &server.uri(),
+            "very-secret-key",
+            API_VERSION,
+            DEPLOYMENT.to_string(),
+        );
 
-        let err = ask(&AzureChatProvider::new(settings)).await.unwrap_err();
+        let err = ask(&provider).await.unwrap_err();
 
         let shown = format!("{err} {err:?}");
         assert!(

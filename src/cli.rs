@@ -1,6 +1,6 @@
 use crate::{
     ai::{
-        azure_chat::{AzureChatProvider, AzureChatSettings},
+        azure_chat::AzureChatProvider,
         azure_provider::{AzureOpenAiProvider, DEFAULT_REQUEST_TIMEOUT},
         hash_provider::HashProvider,
         provider::{ChatProvider, Provider},
@@ -271,6 +271,20 @@ fn build_provider(
     }
 }
 
+fn build_chat_provider(app_config: &AppConfig) -> AzureChatProvider {
+    AzureChatProvider::new(
+        &app_config.azure_openai_endpoint,
+        &app_config.azure_openai_api_key,
+        &app_config.azure_openai_api_version,
+        app_config.azure_openai_chat_deployment.clone(),
+    )
+    .with_request_timeout(app_config.request_timeout)
+    .with_retry_policy(RetryPolicy {
+        max_attempts: app_config.max_attempts,
+        ..Default::default()
+    })
+}
+
 async fn process_query(
     question: String,
     top_k: u16,
@@ -283,7 +297,7 @@ async fn process_query(
     let provider = build_provider(&provider_kind, &app_config, DEFAULT_BATCH_SIZE);
     let collection = &app_config.qdrant_collection;
     let chunks = run(&question, &store, collection, &provider, top_k as u64).await?;
-    let chat = AzureChatProvider::new(AzureChatSettings::from(&app_config));
+    let chat = build_chat_provider(&app_config);
     let output = query_output(&question, &chunks, &provider_kind, retrieval_only, &chat).await?;
     if let Some(note) = output.stderr {
         eprintln!("{}", note);
@@ -360,6 +374,7 @@ mod tests {
         ai::{
             prompt::Prompt,
             provider::{EmbeddingProvider, ProviderError},
+            schema::{SCHEMA_NAME, answer_schema},
         },
         answer::{Answer, AnswerStep, Source},
         chunk::Chunk,
@@ -1165,5 +1180,75 @@ mod tests {
         let vectors = provider.embed(&["some text"]).await.unwrap();
 
         assert_eq!(vectors.len(), 1);
+    }
+
+    // ---- build_chat_provider ----
+
+    // A chat completion with every field the client insists on.
+    fn chat_completion(content: &str) -> Value {
+        json!({
+            "id": "chatcmpl-test",
+            "object": "chat.completion",
+            "created": 1_700_000_000_u32,
+            "model": "gpt-4o-2024-08-06",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+        })
+    }
+
+    async fn ask(provider: &AzureChatProvider) -> Result<String, ProviderError> {
+        let prompt = Prompt {
+            system: "rules".to_string(),
+            user: "question".to_string(),
+        };
+        provider
+            .complete(&prompt, SCHEMA_NAME, &answer_schema())
+            .await
+    }
+
+    // The key, the version and the chat deployment have to get from the config into the request.
+    // The config also names an embedding deployment, and the request must not go there.
+    #[tokio::test]
+    async fn build_chat_provider_sends_the_configured_key_version_and_chat_deployment() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/openai/deployments/chat-prod/chat/completions"))
+            .and(query_param("api-version", "2024-08-01-preview"))
+            .and(header("api-key", "test-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion("{}")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = build_chat_provider(&app_config(&server.uri()));
+
+        let reply = ask(&provider).await.unwrap();
+
+        assert_eq!(reply, "{}");
+    }
+
+    // The settings have to get from the config into the provider. A server that never answers, a
+    // 150 ms timeout and 2 attempts: exactly 2 requests, then "timed out".
+    #[tokio::test]
+    async fn build_chat_provider_gives_the_provider_the_configured_timeout_and_attempts() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
+            .mount(&server)
+            .await;
+        let config = AppConfig {
+            request_timeout: Duration::from_millis(150),
+            max_attempts: 2,
+            ..app_config(&server.uri())
+        };
+        let provider = build_chat_provider(&config);
+
+        let err = ask(&provider).await.unwrap_err();
+
+        assert!(err.to_string().contains("timed out"), "got: {err}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
     }
 }
