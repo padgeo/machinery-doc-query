@@ -131,6 +131,31 @@ fn input_clap_refuses_is_a_usage_error_before_anything_is_connected(#[case] args
         );
 }
 
+// ---- keys in --help (no Docker needed) ----
+
+// --help shows the name of an environment variable and, when it is set, its value. A key in the
+// environment, or in a .env file (which is loaded first), must not be printed there.
+#[rstest]
+#[case::ingest(&["ingest", "--help"])]
+#[case::query(&["query", "--help"])]
+#[case::doctor(&["doctor", "--help"])]
+fn help_does_not_print_the_keys_it_was_given(#[case] args: &[&str]) {
+    let folder = tempfile::tempdir().unwrap();
+
+    machinery(&folder, "http://127.0.0.1:1", "docs")
+        .env("AZURE_OPENAI_API_KEY", "azure-secret-value")
+        .env("QDRANT_API_KEY", "qdrant-secret-value")
+        .args(args)
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("AZURE_OPENAI_API_KEY")
+                .and(predicate::str::contains("QDRANT_API_KEY"))
+                .and(predicate::str::contains("azure-secret-value").not())
+                .and(predicate::str::contains("qdrant-secret-value").not()),
+        );
+}
+
 // ---- against the throwaway Qdrant ----
 
 // The stored text is the question, so it has the vector of the chunk it came from (the

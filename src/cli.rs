@@ -599,6 +599,32 @@ mod tests {
         );
     }
 
+    // ---- keys ----
+
+    // --help prints the value of an environment variable next to its name, and the .env file is
+    // loaded before the arguments are read, so a key that stands there would be printed. The two
+    // keys hide their values, in every command that takes them.
+    #[rstest]
+    #[case::ingest("ingest")]
+    #[case::query("query")]
+    #[case::doctor("doctor")]
+    fn help_never_shows_the_value_of_a_key(#[case] command: &str) {
+        let cli = Cli::command();
+        let subcommand = cli.find_subcommand(command).unwrap();
+
+        for flag in ["api_key", "qdrant_api_key"] {
+            let arg = subcommand
+                .get_arguments()
+                .find(|arg| arg.get_id().as_str() == flag)
+                .expect("the flag exists");
+
+            assert!(
+                arg.is_hide_env_values_set(),
+                "`{command} --help` would show the value of {flag}"
+            );
+        }
+    }
+
     // ---- showing and building the provider ----
 
     // The header of a query names the provider the way the flag spells it, so it can be
