@@ -23,25 +23,40 @@ fn fixtures_dir() -> PathBuf {
 
 // The binary with exactly the settings given here. It runs in an empty folder with an
 // empty environment, so neither a .env file nor the variables of whoever runs the
-// tests can change what it does. The Azure settings are placeholders: the config asks
-// for them even when the hash provider is chosen.
+// tests can change what it does. It uses the hash provider, which needs no Azure setting.
 fn machinery(folder: &TempDir, qdrant_url: &str, collection: &str) -> Command {
     let mut command = assert_cmd::cargo::cargo_bin_cmd!("machinery-doc-query");
     command
         .current_dir(folder.path())
         .env_clear()
+        .env("QDRANT_URL", qdrant_url)
+        .env("QDRANT_COLLECTION", collection)
+        .env("EMBEDDING_PROVIDER", "hash")
+        .env("EMBEDDING_DIMENSIONS", HASH_SIZE.to_string());
+    command
+}
+
+// The binary with no Azure setting and no provider chosen: only what a test adds. Like
+// `machinery`, it runs in an empty folder with an empty environment.
+fn machinery_without_azure(folder: &TempDir, qdrant_url: &str) -> Command {
+    let mut command = assert_cmd::cargo::cargo_bin_cmd!("machinery-doc-query");
+    command
+        .current_dir(folder.path())
+        .env_clear()
+        .env("QDRANT_URL", qdrant_url)
+        .env("QDRANT_COLLECTION", "docs");
+    command
+}
+
+// The three Azure settings that embeddings need.
+fn with_the_embedding_settings(command: &mut Command) -> &mut Command {
+    command
         .env(
             "AZURE_OPENAI_ENDPOINT",
             "https://placeholder.openai.azure.com",
         )
         .env("AZURE_OPENAI_API_KEY", "placeholder")
         .env("AZURE_OPENAI_EMBEDDING_DEPLOYMENT", "placeholder")
-        .env("AZURE_OPENAI_CHAT_DEPLOYMENT", "placeholder")
-        .env("QDRANT_URL", qdrant_url)
-        .env("QDRANT_COLLECTION", collection)
-        .env("EMBEDDING_PROVIDER", "hash")
-        .env("EMBEDDING_DIMENSIONS", HASH_SIZE.to_string());
-    command
 }
 
 // Ingests tests/fixtures/pdfs with the real binary: two readable manuals (3 chunks in
@@ -107,6 +122,106 @@ fn ingest_with_qdrant_down_says_so_before_doing_any_work() {
             predicate::str::starts_with("Error: Cannot reach Qdrant at http://127.0.0.1:1")
                 .and(predicate::str::contains("Is Docker running?")),
         );
+}
+
+// ---- which settings a command needs (no Docker needed) ----
+
+// Nothing listens on port 1, so a command that got past its settings says it cannot reach
+// Qdrant. One that did not says which setting is missing.
+const GOT_PAST_THE_SETTINGS: &str = "Error: Cannot reach Qdrant at http://127.0.0.1:1";
+
+// The offline provider makes its own vectors, so it needs nothing from Azure.
+#[rstest]
+#[case::ingest(&["ingest", "--input-dir", "manuals"])]
+#[case::query(&["query", "how do I drain the boiler?"])]
+fn the_hash_provider_needs_no_azure_setting(#[case] args: &[&str]) {
+    let folder = tempfile::tempdir().unwrap();
+
+    machinery_without_azure(&folder, "http://127.0.0.1:1")
+        .env("EMBEDDING_PROVIDER", "hash")
+        .args(args)
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::starts_with(GOT_PAST_THE_SETTINGS));
+}
+
+// ingest embeds the passages and never asks the chat model.
+#[test]
+fn ingest_needs_no_chat_deployment() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut command = machinery_without_azure(&folder, "http://127.0.0.1:1");
+
+    with_the_embedding_settings(&mut command)
+        .args(["ingest", "--input-dir", "manuals"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::starts_with(GOT_PAST_THE_SETTINGS));
+}
+
+// Printing the passages asks for an embedding of the question and nothing else.
+#[test]
+fn query_retrieval_only_needs_no_chat_deployment() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut command = machinery_without_azure(&folder, "http://127.0.0.1:1");
+
+    with_the_embedding_settings(&mut command)
+        .args(["query", "how do I drain the boiler?", "--retrieval-only"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::starts_with(GOT_PAST_THE_SETTINGS));
+}
+
+// An answer is written by the chat model, so its deployment is needed. The advice names a
+// flag that exists.
+#[test]
+fn an_answer_needs_the_chat_deployment() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut command = machinery_without_azure(&folder, "http://127.0.0.1:1");
+
+    with_the_embedding_settings(&mut command)
+        .args(["query", "how do I drain the boiler?"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::starts_with(
+            "Error: missing azure_openai_chat_deployment: set the AZURE_OPENAI_CHAT_DEPLOYMENT environment variable, add it to .env or pass --chat-deployment",
+        ));
+}
+
+// With nothing set, the first thing to fix is the endpoint.
+#[test]
+fn with_no_azure_setting_at_all_the_first_missing_one_is_the_endpoint() {
+    let folder = tempfile::tempdir().unwrap();
+
+    machinery_without_azure(&folder, "http://127.0.0.1:1")
+        .args(["query", "how do I drain the boiler?"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::starts_with(
+            "Error: missing azure_openai_endpoint: set the AZURE_OPENAI_ENDPOINT environment variable, add it to .env or pass --endpoint",
+        ));
+}
+
+// A variable that is set to nothing (AZURE_OPENAI_API_KEY= in a .env file) is not a key.
+#[test]
+fn a_blank_api_key_counts_as_missing() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut command = machinery_without_azure(&folder, "http://127.0.0.1:1");
+
+    with_the_embedding_settings(&mut command)
+        .env("AZURE_OPENAI_API_KEY", "   ")
+        .env("AZURE_OPENAI_CHAT_DEPLOYMENT", "placeholder")
+        .args(["query", "how do I drain the boiler?"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::starts_with(
+            "Error: missing azure_openai_api_key: set the AZURE_OPENAI_API_KEY environment variable, add it to .env or pass --api-key",
+        ));
 }
 
 // ---- input that clap refuses (no Docker needed) ----

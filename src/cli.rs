@@ -7,7 +7,7 @@ use crate::{
         retry::RetryPolicy,
     },
     chunk::{ChunkOptions, RetrievedChunk},
-    config::AppConfig,
+    config::{AppConfig, AzureUse},
     ingest,
     query::{answer_from_chunks, run},
     render::{render_answer, render_chunks},
@@ -217,7 +217,7 @@ async fn process_ingest(
     connection: ConnectionArgs,
 ) -> Result<(), Error> {
     let provider_kind = connection.provider_kind.clone();
-    let app_config = AppConfig::try_from(connection)?;
+    let app_config = AppConfig::new(connection, AzureUse::for_ingest(&provider_kind))?;
     let store = connect_to_qdrant(&app_config).await?;
     let collection = &app_config.qdrant_collection;
     // clippy note: converting `u16` to `usize` cannot fail
@@ -294,7 +294,10 @@ async fn process_query(
     retrieval_only: bool,
 ) -> Result<()> {
     let provider_kind = connection.provider_kind.clone();
-    let app_config = AppConfig::try_from(connection)?;
+    let app_config = AppConfig::new(
+        connection,
+        AzureUse::for_query(&provider_kind, retrieval_only),
+    )?;
     let store = connect_to_qdrant(&app_config).await?;
     let provider = build_provider(&provider_kind, &app_config, DEFAULT_BATCH_SIZE);
     let collection = &app_config.qdrant_collection;
@@ -351,7 +354,8 @@ async fn query_output<C: ChatProvider>(
 }
 
 fn process_doctor(connection: ConnectionArgs) -> Result<()> {
-    let app_config = AppConfig::try_from(connection)?;
+    let provider_kind = connection.provider_kind.clone();
+    let app_config = AppConfig::new(connection, AzureUse::for_doctor(&provider_kind))?;
     println!("{:?}", app_config);
     println!("'doctor' was called");
     Ok(())
@@ -1252,5 +1256,50 @@ mod tests {
 
         assert!(err.to_string().contains("timed out"), "got: {err}");
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    // ---- the advice of a config error ----
+
+    // A config error says which flag to pass. A flag that does not exist (--api_key for
+    // --api-key) sends the user to a second error.
+    #[rstest]
+    #[case::ingest("ingest")]
+    #[case::query("query")]
+    #[case::doctor("doctor")]
+    fn the_flag_a_missing_setting_error_names_exists(#[case] command: &str) {
+        let args = ConnectionArgs {
+            endpoint: None,
+            api_key: None,
+            api_version: "2024-08-01-preview".to_string(),
+            embedding_deployment: None,
+            chat_deployment: None,
+            qdrant_url: "http://localhost:6334".to_string(),
+            qdrant_api_key: None,
+            qdrant_collection: "docs".to_string(),
+            embedding_dimensions: 8,
+            provider_kind: ProviderKind::Azure,
+            request_timeout_secs: 1,
+            max_attempts: 1,
+        };
+        let flags: Vec<&str> =
+            crate::config::problems(&args, crate::config::AzureUse::EmbeddingsAndChat)
+                .iter()
+                .filter_map(|problem| match problem {
+                    crate::config::ConfigError::Missing { flag, .. } => Some(*flag),
+                    _ => None,
+                })
+                .collect();
+        assert_eq!(flags.len(), 4, "every Azure setting is missing: {flags:?}");
+
+        let cli = Cli::command();
+        let subcommand = cli.find_subcommand(command).expect("the command exists");
+        for flag in flags {
+            assert!(
+                subcommand
+                    .get_arguments()
+                    .any(|arg| arg.get_long() == Some(flag)),
+                "{command} has no --{flag}"
+            );
+        }
     }
 }
