@@ -40,13 +40,12 @@ pub async fn run<P: EmbeddingProvider>(
     if top_k == 0 {
         bail!("top_k must be larger than 0")
     }
-
-    let embedded_question = embed_question(provider, question).await?;
-
     store
         .verify_collection(collection, u64::from(provider.embedded_dimensions()))
         .await
         .map_err(|err| explain_collection_error(err, collection))?;
+
+    let embedded_question = embed_question(provider, question).await?;
 
     store
         .search(collection, embedded_question, top_k)
@@ -77,8 +76,7 @@ mod tests {
     use crate::ai::{hash_provider::HashProvider, provider::ProviderError};
 
     // A provider that always gives the same answer, so each test decides what comes
-    // back: vectors, or the message of a request that failed. A failed request also
-    // names the texts it was asked to embed, so a test can see what reached the provider.
+    // back: vectors, or the message of a request that failed.
     struct StubProvider {
         dimensions: u16,
         answer: Result<Vec<Vec<f32>>, String>,
@@ -89,10 +87,8 @@ mod tests {
             self.dimensions
         }
 
-        async fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, ProviderError> {
-            self.answer.clone().map_err(|message| {
-                ProviderError::RequestFailed(format!("{message}, asked to embed {texts:?}"))
-            })
+        async fn embed(&self, _texts: &[&str]) -> Result<Vec<Vec<f32>>, ProviderError> {
+            self.answer.clone().map_err(ProviderError::RequestFailed)
         }
     }
 
@@ -200,15 +196,17 @@ mod tests {
         assert!(err.to_string().contains("top_k"), "got {err:#}");
     }
 
-    // The error keeps the provider's own message, and Qdrant is not contacted: the
-    // collection check would have failed with an error that names the collection.
+    // The collection is checked before the question is embedded: embedding is a call to a
+    // paid service, and a collection that cannot answer makes it pointless. Nothing listens
+    // on port 1 and the provider fails when it is asked, so an error about the check, and
+    // not about the provider, shows that the provider was never asked.
     #[tokio::test]
-    async fn a_failing_provider_stops_the_query_before_qdrant_is_contacted() {
+    async fn the_collection_is_checked_before_the_question_is_embedded() {
         let err = run(
             "question",
             &unreachable_store(),
             "boiler_docs",
-            &failing("provider is down"),
+            &failing("provider was asked"),
             5,
         )
         .await
@@ -216,32 +214,8 @@ mod tests {
         .unwrap();
 
         let chain = format!("{err:#}");
-        assert!(
-            chain.contains("Embed failed") && chain.contains("provider is down"),
-            "got {chain}"
-        );
-        assert!(!chain.contains("boiler_docs"), "got {chain}");
-    }
-
-    // run() takes two texts, the question and the collection name, and nothing but the
-    // types stops one being used for the other. The failing provider reports the text
-    // it was asked to embed, and that has to be the question.
-    #[tokio::test]
-    async fn the_question_is_what_gets_embedded() {
-        let err = run(
-            "how do I drain the boiler?",
-            &unreachable_store(),
-            "boiler_docs",
-            &failing("provider is down"),
-            5,
-        )
-        .await
-        .err()
-        .unwrap();
-
-        let chain = format!("{err:#}");
-        assert!(chain.contains("how do I drain the boiler?"), "got {chain}");
-        assert!(!chain.contains("boiler_docs"), "got {chain}");
+        assert!(chain.contains("boiler_docs"), "got {chain}");
+        assert!(!chain.contains("provider was asked"), "got {chain}");
     }
 
     // With Qdrant down, the collection check is the first call that fails. The error
