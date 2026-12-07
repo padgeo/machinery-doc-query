@@ -1,7 +1,8 @@
 // Runs the vector store and the ingest pipeline against a real Qdrant in Docker.
-// The tests share one throwaway container (see tests/common), so every test uses
-// collections of its own, and nothing here touches the Qdrant of docker-compose.yml.
-// Docker has to be running.
+// Cargo runs the tests of a binary in parallel, all against one throwaway container (see
+// tests/common), so every test uses collections of its own and none depends on another.
+// Nothing here touches the Qdrant of docker-compose.yml. Docker has to be running, and two
+// `cargo test` runs must not overlap: the container has a fixed name and each run replaces it.
 
 mod common;
 
@@ -554,6 +555,54 @@ async fn querying_with_a_provider_of_another_size_names_both_sizes() {
     assert!(
         message.contains("holds 4-number vectors") && message.contains("makes 3"),
         "got {err:#}"
+    );
+}
+
+// The collection is checked before the question is embedded, so a provider that is down
+// (a bad Azure key, an outage) does not hide that the collection has to be ingested first.
+#[tokio::test]
+async fn a_missing_collection_is_reported_even_when_the_provider_is_down() {
+    let store = QdrantStore::connect(qdrant_url(), None).unwrap();
+
+    let err = query::run(
+        "how do I drain the boiler?",
+        &store,
+        "missing_while_provider_down",
+        &FailingProvider,
+        3,
+    )
+    .await
+    .err()
+    .expect("a missing collection is an error");
+
+    assert!(err.to_string().contains("does not exist"), "got {err:#}");
+}
+
+// Once the collection checks out the question is embedded, and when the provider then
+// fails the error says so and keeps the provider's own message.
+#[tokio::test]
+async fn a_failing_provider_is_reported_with_its_reason_once_the_collection_checks_out() {
+    let store = QdrantStore::connect(qdrant_url(), None).unwrap();
+    store
+        .ensure_collection("failing_provider_query", SIZE, false)
+        .await
+        .unwrap();
+
+    let err = query::run(
+        "how do I drain the boiler?",
+        &store,
+        "failing_provider_query",
+        &FailingProvider,
+        3,
+    )
+    .await
+    .err()
+    .expect("a failing provider is an error");
+
+    let chain = format!("{err:#}");
+    assert!(
+        chain.contains("Embed failed") && chain.contains("provider is down"),
+        "got {chain}"
     );
 }
 
