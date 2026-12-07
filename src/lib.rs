@@ -1,9 +1,12 @@
 pub mod ai;
+pub mod answer;
 pub mod chunk;
 pub mod cli;
 pub mod config;
+pub mod doctor;
 pub mod ingest;
 pub mod pdf;
 pub mod query;
 pub mod render;
 pub mod vector_store;
+pub mod warnings;

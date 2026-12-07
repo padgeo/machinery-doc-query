@@ -605,3 +605,33 @@ async fn a_failing_provider_is_reported_with_its_reason_once_the_collection_chec
         "got {chain}"
     );
 }
+
+// ---- counting ----
+
+#[tokio::test]
+async fn count_points_counts_what_is_stored() {
+    let store = QdrantStore::connect(qdrant_url(), None).unwrap();
+    store
+        .ensure_collection("count_points", SIZE, false)
+        .await
+        .unwrap();
+    assert_eq!(store.count_points("count_points").await.unwrap(), 0);
+
+    store
+        .upsert_chunks(
+            "count_points",
+            &[chunk("a.pdf", 0, "one"), chunk("a.pdf", 1, "two")],
+            &[vec![1.0; 4], vec![0.5; 4]],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(store.count_points("count_points").await.unwrap(), 2);
+}
+
+#[tokio::test]
+async fn counting_the_points_of_a_missing_collection_is_an_error() {
+    let store = QdrantStore::connect(qdrant_url(), None).unwrap();
+
+    assert!(store.count_points("count_points_missing").await.is_err());
+}
