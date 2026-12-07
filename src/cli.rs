@@ -7,13 +7,14 @@ use crate::{
         retry::RetryPolicy,
     },
     chunk::{ChunkOptions, RetrievedChunk},
-    config::{AppConfig, AzureUse},
+    config::{AppConfig, AzureUse, problems},
+    doctor::{self, Check, Report},
     ingest,
     query::{answer_from_chunks, run},
     render::{render_answer, render_chunks},
     vector_store::qdrant::QdrantStore,
 };
-use anyhow::{Context, Error, Result};
+use anyhow::{Context, Error, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum, value_parser};
 use std::{fmt::Display, path::PathBuf};
 
@@ -89,7 +90,7 @@ enum Commands {
         #[command(flatten)]
         connection: ConnectionArgs,
     },
-    /// Show the settings the other commands would use. The keys are hidden.
+    /// Check the settings, Qdrant and Azure OpenAI, and say what to fix. The keys are hidden.
     Doctor {
         #[command(flatten)]
         connection: ConnectionArgs,
@@ -202,7 +203,7 @@ pub async fn open_cli() -> Result<()> {
             connection,
             retrieval_only,
         } => process_query(question, top_k, connection, retrieval_only).await,
-        Commands::Doctor { connection } => process_doctor(connection),
+        Commands::Doctor { connection } => process_doctor(connection).await,
     }
 }
 
@@ -353,12 +354,57 @@ async fn query_output<C: ChatProvider>(
     }
 }
 
-fn process_doctor(connection: ConnectionArgs) -> Result<()> {
+async fn process_doctor(connection: ConnectionArgs) -> Result<()> {
     let provider_kind = connection.provider_kind.clone();
-    let app_config = AppConfig::new(connection, AzureUse::for_doctor(&provider_kind))?;
-    println!("{:?}", app_config);
-    println!("'doctor' was called");
+    let found = problems(&connection, AzureUse::for_doctor(&provider_kind));
+    let plan = doctor::plan(&found, &provider_kind);
+    let mut checks = doctor::check_settings(&found, &provider_kind);
+
+    // The problems are reported above, so the config must not stop at the first one: only the
+    // Qdrant URL can stop it now. A missing Azure setting stays an empty string, and the plan
+    // has skipped the checks that would use it.
+    let config = AppConfig::new(connection, AzureUse::Nothing)
+        .ok()
+        .map(|mut config| {
+            // doctor asks once and does not wait long for an answer
+            config.request_timeout = doctor::azure_timeout(config.request_timeout);
+            config.max_attempts = 1;
+            config
+        });
+    checks.push(match config_for(plan.qdrant, config.as_ref()) {
+        Ok(config) => doctor::check_qdrant(config).await,
+        Err(reason) => Check::skipped("Qdrant", reason),
+    });
+    checks.push(match config_for(plan.embeddings, config.as_ref()) {
+        Ok(config) => {
+            let provider = build_provider(&provider_kind, config, DEFAULT_BATCH_SIZE);
+            doctor::check_embeddings(&provider, &config.azure_openai_embedding_deployment).await
+        }
+        Err(reason) => Check::skipped("Embeddings", reason),
+    });
+
+    checks.push(match config_for(plan.chat, config.as_ref()) {
+        Ok(config) => {
+            let chat = build_chat_provider(config);
+            doctor::check_chat(&chat, &config.azure_openai_chat_deployment).await
+        }
+        Err(reason) => Check::skipped("Chat", reason),
+    });
+
+    let report = Report { checks };
+    println!("{}", report.render());
+    if report.failed() > 0 {
+        bail!("{}", report.summary());
+    }
     Ok(())
+}
+
+fn config_for(step: doctor::Step, config: Option<&AppConfig>) -> Result<&AppConfig, &'static str> {
+    match (step, config) {
+        (doctor::Step::Run, Some(config)) => Ok(config),
+        (doctor::Step::Skip(reason), _) => Err(reason),
+        (doctor::Step::Run, None) => Err(doctor::FIX_THE_URL_FIRST),
+    }
 }
 
 // Connects to Qdrant and asks it to answer, so that a stopped container is reported

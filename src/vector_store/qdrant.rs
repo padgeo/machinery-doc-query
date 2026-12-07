@@ -1,8 +1,8 @@
 use qdrant_client::{
     Qdrant, QdrantError,
     qdrant::{
-        CreateCollectionBuilder, Distance, PointStruct, QueryPointsBuilder, UpsertPointsBuilder,
-        VectorParamsBuilder, vectors_config::Config,
+        CountPointsBuilder, CreateCollectionBuilder, Distance, PointStruct, QueryPointsBuilder,
+        UpsertPointsBuilder, VectorParamsBuilder, vectors_config::Config,
     },
 };
 use uuid::Uuid;
@@ -52,6 +52,20 @@ impl QdrantStore {
             .await
             .map(|_| ())
             .map_err(QdrantStoreError::QdrantProcessError)
+    }
+
+    /// How many points `collection` holds, counted exactly. It is an error when the
+    /// collection does not exist.
+    pub async fn count_points(&self, collection: &str) -> Result<u64, QdrantStoreError> {
+        let count = self
+            .client
+            .count(CountPointsBuilder::new(collection).exact(true))
+            .await
+            .map_err(QdrantStoreError::QdrantProcessError)?;
+        match count.result {
+            Some(c) => Ok(c.count),
+            None => Ok(0),
+        }
     }
 
     pub async fn ensure_collection(
