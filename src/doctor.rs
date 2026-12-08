@@ -1,4 +1,4 @@
-//! The `doctor` command: checks the settings, Qdrant and Azure OpenAI one by one and says what
+//! The `doctor` command: checks the settings, Qdrant and the models one by one and says what
 //! to fix. Each check stands on its own, so one failure never hides another.
 
 use tokio::time::Instant;
@@ -20,10 +20,18 @@ use std::time::Duration;
 /// commands are willing to wait.
 pub const AZURE_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The timeout `doctor` gives each request to Azure: the one that was set with
-/// `--request-timeout-secs`, but never more than `AZURE_CHECK_TIMEOUT`.
-pub fn azure_timeout(configured: Duration) -> Duration {
-    configured.min(AZURE_CHECK_TIMEOUT)
+/// The same for the local server. It is longer because the server may have to load a model
+/// before it can answer.
+pub const LOCAL_CHECK_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// The timeout `doctor` gives each request to a model: the one that was set with
+/// `--request-timeout-secs`, but never more than the provider's limit above.
+pub fn check_timeout(kind: &ProviderKind, configured: Duration) -> Duration {
+    let limit = match kind {
+        ProviderKind::Local => LOCAL_CHECK_TIMEOUT,
+        ProviderKind::Azure | ProviderKind::Hash => AZURE_CHECK_TIMEOUT,
+    };
+    configured.min(limit)
 }
 
 /// Why the Embeddings check is not run with the hash provider.
@@ -31,14 +39,44 @@ pub const NO_AZURE_CALL: &str =
     "the hash provider makes its vectors on this machine, so there is no Azure call to check";
 /// Why the Chat check is not run with the hash provider.
 pub const NO_CHAT_MODEL: &str = "the hash provider has no chat model";
-/// Why an Azure check is not run when one of its settings is missing.
+/// Why a model check is not run when one of its settings is missing.
 pub const SETTINGS_MISSING: &str = "its settings are missing (see Settings above)";
 /// Why a check is not run when the Qdrant URL is not a URL.
 pub const FIX_THE_URL_FIRST: &str = "the Qdrant URL above has to be fixed first";
+/// Why a model check is not run when the local server's URL is not an http URL.
+pub const FIX_THE_LOCAL_URL_FIRST: &str = "the local AI URL above has to be fixed first";
 /// What to do about an embeddings check that did not answer.
 const EMBEDDINGS_HINT: &str = "check AZURE_OPENAI_ENDPOINT, AZURE_OPENAI_API_KEY and AZURE_OPENAI_EMBEDDING_DEPLOYMENT (the name of the deployment, not of the model)";
 /// What to do about a chat check that did not pass.
 const CHAT_HINT: &str = "check AZURE_OPENAI_CHAT_DEPLOYMENT (the name of the deployment, not of the model). It has to support structured outputs: gpt-4o 2024-08-06 or newer, gpt-4.1 or the gpt-5 family, with API version 2024-08-01-preview or newer";
+/// The same two hints for the local server.
+const LOCAL_EMBEDDINGS_HINT: &str = "check LOCAL_AI_URL (it usually ends in /v1) and LOCAL_EMBEDDING_MODEL, and that the server is running, with your SSH tunnel to it if you use one";
+const LOCAL_CHAT_HINT: &str = "check LOCAL_AI_URL (it usually ends in /v1) and LOCAL_CHAT_MODEL, and that the server is running, with your SSH tunnel to it if you use one. The model has to be able to follow a JSON schema";
+
+/// The words of a model check that differ between the providers: Azure has deployments, the
+/// local server has models, and each has its own settings to look at.
+struct Wording {
+    noun: &'static str,
+    embeddings_hint: &'static str,
+    chat_hint: &'static str,
+}
+
+impl Wording {
+    fn of(kind: &ProviderKind) -> Wording {
+        match kind {
+            ProviderKind::Local => Wording {
+                noun: "model",
+                embeddings_hint: LOCAL_EMBEDDINGS_HINT,
+                chat_hint: LOCAL_CHAT_HINT,
+            },
+            ProviderKind::Azure | ProviderKind::Hash => Wording {
+                noun: "deployment",
+                embeddings_hint: EMBEDDINGS_HINT,
+                chat_hint: CHAT_HINT,
+            },
+        }
+    }
+}
 
 /// How one check ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,8 +277,11 @@ pub struct Plan {
 /// - Chat with the hash provider is `Skip(NO_CHAT_MODEL)`. With the azure provider it runs,
 ///   unless the endpoint, the API key or the chat deployment is missing
 ///   (`Skip(SETTINGS_MISSING)`) or the Qdrant URL is not a URL (`Skip(FIX_THE_URL_FIRST)`).
+/// - With the local provider both work the same way, on the server's URL and the model of the
+///   check. A URL that is no http URL is `Skip(FIX_THE_LOCAL_URL_FIRST)`.
 ///
-/// The reasons come in that order: the provider first, then a missing setting, then the URL.
+/// The reasons come in that order: the provider first, then a missing setting, then the local
+/// URL, then the Qdrant URL.
 pub fn plan(found: &[ConfigError], provider: &ProviderKind) -> Plan {
     // What a check that can otherwise run comes to when the URL is no URL: nothing is connected
     // without it, so it is the last word of every check.
@@ -253,14 +294,21 @@ pub fn plan(found: &[ConfigError], provider: &ProviderKind) -> Plan {
         Step::Run
     };
 
-    // After the provider, a missing setting is a better reason than the URL: it is still
+    // Only the local provider's settings can have this problem.
+    let local_url_is_bad = found
+        .iter()
+        .any(|problem| matches!(problem, ConfigError::InvalidLocalAiUrl(_)));
+
+    // After the provider, a missing setting is a better reason than a bad URL: it is still
     // there once the URL is fixed. `env_vars` are the settings this check needs.
-    let azure_check = |env_vars: &[&str]| {
+    let model_check = |env_vars: &[&str]| {
         let is_missing = found.iter().any(|problem| {
-                matches!(problem, ConfigError::Missing { env_var, .. } if env_vars.contains(env_var))
-            });
+            matches!(problem, ConfigError::Missing { env_var, .. } if env_vars.contains(env_var))
+        });
         if is_missing {
             Step::Skip(SETTINGS_MISSING)
+        } else if local_url_is_bad {
+            Step::Skip(FIX_THE_LOCAL_URL_FIRST)
         } else {
             url_step
         }
@@ -269,20 +317,20 @@ pub fn plan(found: &[ConfigError], provider: &ProviderKind) -> Plan {
     let (embeddings, chat) = match provider {
         ProviderKind::Hash => (Step::Skip(NO_AZURE_CALL), Step::Skip(NO_CHAT_MODEL)),
         ProviderKind::Azure => (
-            azure_check(&[
+            model_check(&[
                 "AZURE_OPENAI_ENDPOINT",
                 "AZURE_OPENAI_API_KEY",
                 "AZURE_OPENAI_EMBEDDING_DEPLOYMENT",
             ]),
-            azure_check(&[
+            model_check(&[
                 "AZURE_OPENAI_ENDPOINT",
                 "AZURE_OPENAI_API_KEY",
                 "AZURE_OPENAI_CHAT_DEPLOYMENT",
             ]),
         ),
         ProviderKind::Local => (
-            azure_check(&["LOCAL_AI_URL", "LOCAL_EMBEDDING_MODEL"]),
-            azure_check(&["LOCAL_AI_URL", "LOCAL_CHAT_MODEL"]),
+            model_check(&["LOCAL_AI_URL", "LOCAL_EMBEDDING_MODEL"]),
+            model_check(&["LOCAL_AI_URL", "LOCAL_CHAT_MODEL"]),
         ),
     };
     Plan {
@@ -295,11 +343,11 @@ pub fn plan(found: &[ConfigError], provider: &ProviderKind) -> Plan {
 /// The Settings part of the report.
 ///
 /// Without problems it is one `Ok` check named "Settings" with the message
-/// `every setting the azure provider needs is set` (or `hash`). With problems it is one `Fail`
-/// check named "Settings" for each of them, in their order: the message is the error as it is
-/// written (`ConfigError`'s `to_string`). A Qdrant URL that is no URL also gets the hint
-/// `use the address of the Qdrant gRPC port, for example http://localhost:6334`. The others
-/// have no hint, because their message already says what to do.
+/// `every setting the azure provider needs is set` (or `hash`, or `local`). With problems it is
+/// one `Fail` check named "Settings" for each of them, in their order: the message is the error
+/// as it is written (`ConfigError`'s `to_string`). A Qdrant URL that is no URL also gets the
+/// hint `use the address of the Qdrant gRPC port, for example http://localhost:6334`. The
+/// others have no hint, because their message already says what to do.
 pub fn check_settings(found: &[ConfigError], provider: &ProviderKind) -> Vec<Check> {
     if found.is_empty() {
         return vec![Check {
@@ -427,9 +475,13 @@ pub async fn check_qdrant(config: &AppConfig) -> Check {
     }
 }
 
-/// Does the embedding deployment answer, with vectors of the size the collection needs?
-/// Named "Embeddings". It embeds one short text, once, and nothing more: every request costs
-/// money.
+/// Does the embedding model answer, with vectors of the size the collection needs?
+/// Named "Embeddings". It embeds one short text, once, and nothing more: with Azure every
+/// request costs money.
+///
+/// `deployment` is the name of the Azure deployment, or of the local model. With the local
+/// provider the messages say `model` where these say `deployment`, and the hint is about the
+/// local settings.
 ///
 /// - It answers: `Ok`, `deployment "<deployment>" answered with <n> numbers per vector (<t>
 ///   ms)`.
@@ -441,22 +493,28 @@ pub async fn check_qdrant(config: &AppConfig) -> Check {
 ///   `check AZURE_OPENAI_ENDPOINT, AZURE_OPENAI_API_KEY and AZURE_OPENAI_EMBEDDING_DEPLOYMENT
 ///   (the name of the deployment, not of the model)`.
 /// - An answer without a vector is a `Fail` too, not a panic.
-pub async fn check_embeddings<P: EmbeddingProvider>(provider: &P, deployment: &str) -> Check {
+pub async fn check_embeddings<P: EmbeddingProvider>(
+    provider: &P,
+    deployment: &str,
+    kind: &ProviderKind,
+) -> Check {
     let check = |status, message: String, hint: Option<&str>| Check {
         name: "Embeddings",
         status,
         message,
         hint: hint.map(str::to_owned),
     };
+    let words = Wording::of(kind);
+    let noun = words.noun;
 
     let started = Instant::now();
-    // One short text, once: every request costs money.
+    // One short text, once: with Azure every request costs money.
     match provider.embed(&["connection test"]).await {
         Ok(vectors) => match vectors.first() {
             Some(vector) => check(
                 Status::Ok,
                 format!(
-                    "deployment \"{deployment}\" answered with {} numbers per vector ({} ms)",
+                    "{noun} \"{deployment}\" answered with {} numbers per vector ({} ms)",
                     vector.len(),
                     started.elapsed().as_millis()
                 ),
@@ -464,30 +522,31 @@ pub async fn check_embeddings<P: EmbeddingProvider>(provider: &P, deployment: &s
             ),
             None => check(
                 Status::Fail,
-                format!("deployment \"{deployment}\" answered without a vector"),
-                Some(EMBEDDINGS_HINT),
+                format!("{noun} \"{deployment}\" answered without a vector"),
+                Some(words.embeddings_hint),
             ),
         },
         Err(ProviderError::DimensionMismatch { expected, got }) => check(
             Status::Fail,
             format!(
-                "deployment \"{deployment}\" makes vectors of {got} numbers, but EMBEDDING_DIMENSIONS is {expected}"
+                "{noun} \"{deployment}\" makes vectors of {got} numbers, but EMBEDDING_DIMENSIONS is {expected}"
             ),
             Some(&format!(
-                "set EMBEDDING_DIMENSIONS={got} and ingest again with --recreate-collection, or use a deployment that makes {expected}"
+                "set EMBEDDING_DIMENSIONS={got} and ingest again with --recreate-collection, or use a {noun} that makes {expected}"
             )),
         ),
         Err(other) => check(
             Status::Fail,
-            format!("deployment \"{deployment}\" did not answer: {other}"),
-            Some(EMBEDDINGS_HINT),
+            format!("{noun} \"{deployment}\" did not answer: {other}"),
+            Some(words.embeddings_hint),
         ),
     }
 }
 
-/// Does the chat deployment answer in the strict answer format? Named "Chat". It asks once,
+/// Does the chat model answer in the strict answer format? Named "Chat". It asks once,
 /// with the prompt the `query` command builds for a question that found no passages and with
 /// the real answer schema, so it also shows whether the model supports structured outputs.
+/// As in `check_embeddings`, the local provider says `model` and has a hint of its own.
 ///
 /// - The reply follows the schema: `Ok`, `deployment "<deployment>" answered in the strict
 ///   answer format (<t> ms)`.
@@ -499,13 +558,15 @@ pub async fn check_embeddings<P: EmbeddingProvider>(provider: &P, deployment: &s
 /// Both failures carry the hint `check AZURE_OPENAI_CHAT_DEPLOYMENT (the name of the
 /// deployment, not of the model). It has to support structured outputs: gpt-4o 2024-08-06 or
 /// newer, gpt-4.1 or the gpt-5 family, with API version 2024-08-01-preview or newer`.
-pub async fn check_chat<C: ChatProvider>(chat: &C, deployment: &str) -> Check {
+pub async fn check_chat<C: ChatProvider>(chat: &C, deployment: &str, kind: &ProviderKind) -> Check {
     let check = |status, message: String, hint: Option<&str>| Check {
         name: "Chat",
         status,
         message,
         hint: hint.map(str::to_owned),
     };
+    let words = Wording::of(kind);
+    let noun = words.noun;
 
     // What `query` sends when it found no passages, with the real schema: a deployment that
     // passes this can write answers.
@@ -519,23 +580,21 @@ pub async fn check_chat<C: ChatProvider>(chat: &C, deployment: &str) -> Check {
             Ok(_) => check(
                 Status::Ok,
                 format!(
-                    "deployment \"{deployment}\" answered in the strict answer format ({} ms)",
+                    "{noun} \"{deployment}\" answered in the strict answer format ({} ms)",
                     started.elapsed().as_millis()
                 ),
                 None,
             ),
             Err(why) => check(
                 Status::Fail,
-                format!(
-                    "deployment \"{deployment}\" answered, but not in the answer format: {why}"
-                ),
-                Some(CHAT_HINT),
+                format!("{noun} \"{deployment}\" answered, but not in the answer format: {why}"),
+                Some(words.chat_hint),
             ),
         },
         Err(other) => check(
             Status::Fail,
-            format!("deployment \"{deployment}\" did not answer: {other}"),
-            Some(CHAT_HINT),
+            format!("{noun} \"{deployment}\" did not answer: {other}"),
+            Some(words.chat_hint),
         ),
     }
 }
@@ -718,15 +777,21 @@ mod tests {
     // ---- the timeout ----
 
     #[rstest]
-    #[case::the_default_of_the_other_commands(Duration::from_secs(120), Duration::from_secs(10))]
-    #[case::just_above_the_limit(Duration::from_secs(11), Duration::from_secs(10))]
-    #[case::exactly_the_limit(Duration::from_secs(10), Duration::from_secs(10))]
-    #[case::shorter_is_kept(Duration::from_secs(1), Duration::from_secs(1))]
-    fn doctor_never_waits_longer_than_the_limit_for_azure_but_may_wait_less(
-        #[case] configured: Duration,
-        #[case] expected: Duration,
+    #[case::the_default_of_the_other_commands(ProviderKind::Azure, 120, 10)]
+    #[case::just_above_the_limit(ProviderKind::Azure, 11, 10)]
+    #[case::exactly_the_limit(ProviderKind::Azure, 10, 10)]
+    #[case::shorter_is_kept(ProviderKind::Azure, 1, 1)]
+    #[case::local_may_have_to_load_a_model_so_it_gets_longer(ProviderKind::Local, 120, 90)]
+    #[case::local_shorter_is_kept(ProviderKind::Local, 30, 30)]
+    fn doctor_never_waits_longer_than_the_providers_limit_but_may_wait_less(
+        #[case] provider: ProviderKind,
+        #[case] configured_secs: u64,
+        #[case] expected_secs: u64,
     ) {
-        assert_eq!(azure_timeout(configured), expected);
+        assert_eq!(
+            check_timeout(&provider, Duration::from_secs(configured_secs)),
+            Duration::from_secs(expected_secs)
+        );
     }
 
     // ---- the settings ----
@@ -779,6 +844,7 @@ mod tests {
     #[rstest]
     #[case::azure(ProviderKind::Azure, "azure")]
     #[case::hash(ProviderKind::Hash, "hash")]
+    #[case::local(ProviderKind::Local, "local")]
     fn settings_without_problems_are_one_ok_check_that_names_the_provider(
         #[case] provider: ProviderKind,
         #[case] word: &str,
@@ -847,6 +913,88 @@ mod tests {
     }
 
     // ---- which checks can run ----
+
+    // Complete settings for the local provider, for a test to break.
+    fn local_args() -> ConnectionArgs {
+        ConnectionArgs {
+            local_ai_url: Some("http://127.0.0.1:8080/v1".to_string()),
+            local_embedding_model: Some("qwen3-embedding-4b".to_string()),
+            local_chat_model: Some("qwen-general".to_string()),
+            ..args(ProviderKind::Local)
+        }
+    }
+
+    fn local_plan(args: ConnectionArgs) -> Plan {
+        let found = problems(&args, AzureUse::for_doctor(&ProviderKind::Local));
+        plan(&found, &ProviderKind::Local)
+    }
+
+    #[test]
+    fn with_everything_in_place_the_local_provider_runs_every_check() {
+        assert_eq!(
+            local_plan(local_args()),
+            Plan {
+                qdrant: Step::Run,
+                embeddings: Step::Run,
+                chat: Step::Run
+            }
+        );
+    }
+
+    // Nothing can be asked at an address without http, so asking would only add a second and
+    // less helpful failure.
+    #[test]
+    fn a_local_url_without_http_skips_both_model_checks_but_not_qdrant() {
+        let args = ConnectionArgs {
+            local_ai_url: Some("localhost:8080/v1".to_string()),
+            ..local_args()
+        };
+
+        assert_eq!(
+            local_plan(args),
+            Plan {
+                qdrant: Step::Run,
+                embeddings: Step::Skip(FIX_THE_LOCAL_URL_FIRST),
+                chat: Step::Skip(FIX_THE_LOCAL_URL_FIRST)
+            }
+        );
+    }
+
+    #[test]
+    fn a_missing_local_model_is_a_better_reason_than_the_bad_url() {
+        let args = ConnectionArgs {
+            local_ai_url: Some("localhost:8080/v1".to_string()),
+            local_chat_model: None,
+            ..local_args()
+        };
+
+        assert_eq!(
+            local_plan(args),
+            Plan {
+                qdrant: Step::Run,
+                embeddings: Step::Skip(FIX_THE_LOCAL_URL_FIRST),
+                chat: Step::Skip(SETTINGS_MISSING)
+            }
+        );
+    }
+
+    #[test]
+    fn with_both_urls_bad_the_model_checks_name_the_local_one() {
+        let args = ConnectionArgs {
+            local_ai_url: Some("localhost:8080/v1".to_string()),
+            qdrant_url: "not a url".to_string(),
+            ..local_args()
+        };
+
+        assert_eq!(
+            local_plan(args),
+            Plan {
+                qdrant: Step::Skip(FIX_THE_URL_FIRST),
+                embeddings: Step::Skip(FIX_THE_LOCAL_URL_FIRST),
+                chat: Step::Skip(FIX_THE_LOCAL_URL_FIRST)
+            }
+        );
+    }
 
     #[test]
     fn with_everything_in_place_the_azure_provider_runs_every_check() {
@@ -1102,7 +1250,7 @@ mod tests {
     async fn a_deployment_that_answers_is_ok_and_says_how_long_its_vectors_are() {
         let provider = StubEmbeddings::replying(Ok(vec![vec![0.5; 4]]));
 
-        let check = check_embeddings(&provider, "emb-prod").await;
+        let check = check_embeddings(&provider, "emb-prod", &ProviderKind::Azure).await;
 
         assert_eq!(check.name, "Embeddings");
         assert_eq!(check.status, Status::Ok);
@@ -1118,7 +1266,7 @@ mod tests {
     async fn the_deployment_is_asked_once_with_one_short_text() {
         let provider = StubEmbeddings::replying(Ok(vec![vec![0.5; 4]]));
 
-        check_embeddings(&provider, "emb-prod").await;
+        check_embeddings(&provider, "emb-prod", &ProviderKind::Azure).await;
 
         let asked = provider.asked.lock().unwrap();
         assert_eq!(asked.len(), 1, "one request");
@@ -1137,7 +1285,7 @@ mod tests {
             got: 4,
         }));
 
-        let check = check_embeddings(&provider, "emb-prod").await;
+        let check = check_embeddings(&provider, "emb-prod", &ProviderKind::Azure).await;
 
         assert_eq!(check.status, Status::Fail);
         assert_eq!(
@@ -1158,7 +1306,7 @@ mod tests {
             "401 Unauthorized: invalid subscription key".to_string(),
         )));
 
-        let check = check_embeddings(&provider, "emb-prod").await;
+        let check = check_embeddings(&provider, "emb-prod", &ProviderKind::Azure).await;
 
         assert_eq!(check.status, Status::Fail);
         assert_eq!(
@@ -1180,7 +1328,7 @@ mod tests {
             got: 0,
         }));
 
-        let check = check_embeddings(&provider, "emb-prod").await;
+        let check = check_embeddings(&provider, "emb-prod", &ProviderKind::Azure).await;
 
         assert_eq!(check.status, Status::Fail);
         assert!(
@@ -1196,7 +1344,7 @@ mod tests {
     async fn an_answer_without_a_vector_fails_instead_of_panicking() {
         let provider = StubEmbeddings::replying(Ok(vec![]));
 
-        let check = check_embeddings(&provider, "emb-prod").await;
+        let check = check_embeddings(&provider, "emb-prod", &ProviderKind::Azure).await;
 
         assert_eq!(check.status, Status::Fail);
         assert!(
@@ -1206,7 +1354,73 @@ mod tests {
         );
     }
 
+    // The local server has models, not deployments, and the Azure settings are not its own.
+    #[tokio::test]
+    async fn a_local_embedding_model_that_does_not_answer_gets_the_local_hint() {
+        let provider = StubEmbeddings::replying(Err(ProviderError::RequestFailed(
+            "connection refused".to_string(),
+        )));
+
+        let check = check_embeddings(&provider, "qwen3-embedding-4b", &ProviderKind::Local).await;
+
+        assert_eq!(check.status, Status::Fail);
+        assert_eq!(
+            check.message,
+            "model \"qwen3-embedding-4b\" did not answer: request to the model failed: connection refused"
+        );
+        let hint = check.hint.expect("a hint");
+        assert!(
+            hint.contains("LOCAL_AI_URL") && hint.contains("LOCAL_EMBEDDING_MODEL"),
+            "got {hint:?}"
+        );
+        assert!(!hint.contains("AZURE"), "got {hint:?}");
+    }
+
+    // The likeliest first mistake: the default size is 1536, the local model makes 2560.
+    #[tokio::test]
+    async fn local_vectors_of_another_size_suggest_another_model() {
+        let provider = StubEmbeddings::replying(Err(ProviderError::DimensionMismatch {
+            expected: 1536,
+            got: 2560,
+        }));
+
+        let check = check_embeddings(&provider, "qwen3-embedding-4b", &ProviderKind::Local).await;
+
+        assert_eq!(
+            check.message,
+            "model \"qwen3-embedding-4b\" makes vectors of 2560 numbers, but EMBEDDING_DIMENSIONS is 1536"
+        );
+        assert_eq!(
+            check.hint.as_deref(),
+            Some(
+                "set EMBEDDING_DIMENSIONS=2560 and ingest again with --recreate-collection, or use a model that makes 1536"
+            )
+        );
+    }
+
     // ---- the chat ----
+
+    #[tokio::test]
+    async fn a_local_chat_model_that_does_not_answer_gets_the_local_hint() {
+        let chat = StubChat::replying(Err(ProviderError::NoAnswer));
+
+        let check = check_chat(&chat, "qwen-general", &ProviderKind::Local).await;
+
+        assert_eq!(check.status, Status::Fail);
+        assert!(
+            check
+                .message
+                .starts_with("model \"qwen-general\" did not answer: "),
+            "got {:?}",
+            check.message
+        );
+        let hint = check.hint.expect("a hint");
+        assert!(
+            hint.contains("LOCAL_AI_URL") && hint.contains("LOCAL_CHAT_MODEL"),
+            "got {hint:?}"
+        );
+        assert!(!hint.contains("AZURE"), "got {hint:?}");
+    }
 
     const CHAT_HINT: &str = "check AZURE_OPENAI_CHAT_DEPLOYMENT (the name of the deployment, not of the model). It has to support structured outputs: gpt-4o 2024-08-06 or newer, gpt-4.1 or the gpt-5 family, with API version 2024-08-01-preview or newer";
 
@@ -1253,7 +1467,7 @@ mod tests {
     async fn a_reply_in_the_answer_format_is_ok() {
         let chat = StubChat::replying(Ok(a_valid_answer()));
 
-        let check = check_chat(&chat, "chat-prod").await;
+        let check = check_chat(&chat, "chat-prod", &ProviderKind::Azure).await;
 
         assert_eq!(check.name, "Chat");
         assert_eq!(check.status, Status::Ok);
@@ -1270,7 +1484,7 @@ mod tests {
     async fn the_request_has_the_real_schema_and_no_passages_and_is_made_once() {
         let chat = StubChat::replying(Ok(a_valid_answer()));
 
-        check_chat(&chat, "chat-prod").await;
+        check_chat(&chat, "chat-prod", &ProviderKind::Azure).await;
 
         let seen = chat.seen.lock().unwrap();
         assert_eq!(seen.len(), 1, "one request");
@@ -1294,7 +1508,7 @@ mod tests {
     ) {
         let chat = StubChat::replying(Ok(reply.to_string()));
 
-        let check = check_chat(&chat, "chat-prod").await;
+        let check = check_chat(&chat, "chat-prod", &ProviderKind::Azure).await;
 
         assert_eq!(check.status, Status::Fail);
         assert!(
@@ -1320,7 +1534,7 @@ mod tests {
         let written = error.to_string();
         let chat = StubChat::replying(Err(error));
 
-        let check = check_chat(&chat, "chat-prod").await;
+        let check = check_chat(&chat, "chat-prod", &ProviderKind::Azure).await;
 
         assert_eq!(check.status, Status::Fail);
         assert_eq!(

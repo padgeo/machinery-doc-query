@@ -412,7 +412,7 @@ async fn process_doctor(connection: ConnectionArgs) -> Result<()> {
         .ok()
         .map(|mut config| {
             // doctor asks once and does not wait long for an answer
-            config.request_timeout = doctor::azure_timeout(config.request_timeout);
+            config.request_timeout = doctor::check_timeout(&provider_kind, config.request_timeout);
             config.max_attempts = 1;
             config
         });
@@ -424,7 +424,7 @@ async fn process_doctor(connection: ConnectionArgs) -> Result<()> {
         Ok(config) => {
             let provider = build_provider(&provider_kind, config, DEFAULT_BATCH_SIZE);
             let (embedding_model, _) = model_names(&provider_kind, config);
-            doctor::check_embeddings(&provider, embedding_model).await
+            doctor::check_embeddings(&provider, embedding_model, &provider_kind).await
         }
         Err(reason) => Check::skipped("Embeddings", reason),
     });
@@ -433,7 +433,7 @@ async fn process_doctor(connection: ConnectionArgs) -> Result<()> {
         Ok(config) => {
             let chat = build_chat_provider(&provider_kind, config);
             let (_, chat_model) = model_names(&provider_kind, config);
-            doctor::check_chat(&chat, chat_model).await
+            doctor::check_chat(&chat, chat_model, &provider_kind).await
         }
         Err(reason) => Check::skipped("Chat", reason),
     });

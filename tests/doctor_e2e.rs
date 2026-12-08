@@ -572,6 +572,50 @@ async fn a_slow_local_server_times_out_and_each_model_is_asked_once() {
     }
 }
 
+// A model that has to load first answers later than the 10 seconds Azure is given. This
+// test takes that long.
+#[tokio::test]
+async fn doctor_waits_for_a_local_model_that_is_still_loading() {
+    let folder = tempfile::tempdir().unwrap();
+    let server = local_ai(
+        embeddings_of(usize::from(VECTOR_SIZE)),
+        chat_answering(&a_valid_answer()).set_delay(Duration::from_secs(11)),
+    )
+    .await;
+
+    let assert = with_local(&folder, &server).arg("doctor").assert().code(1);
+
+    let stdout = stdout_of(&assert);
+    assert!(line_of(&stdout, "Chat").starts_with("[ ok ]"), "{stdout}");
+}
+
+#[test]
+fn a_local_url_without_http_is_reported_and_the_model_checks_are_skipped() {
+    let folder = tempfile::tempdir().unwrap();
+
+    let assert = bare(&folder, NO_QDRANT)
+        .env("EMBEDDING_PROVIDER", "local")
+        .env("LOCAL_AI_URL", "localhost:8080/v1")
+        .env("LOCAL_EMBEDDING_MODEL", "embed-local")
+        .env("LOCAL_CHAT_MODEL", "chat-local")
+        .arg("doctor")
+        .assert()
+        .code(1);
+
+    let stdout = stdout_of(&assert);
+    assert!(
+        line_of(&stdout, "Settings").contains("invalid local AI URL"),
+        "{stdout}"
+    );
+    for name in ["Embeddings", "Chat"] {
+        let line = line_of(&stdout, name);
+        assert!(
+            line.starts_with("[skip]") && line.contains("local AI URL above"),
+            "{stdout}"
+        );
+    }
+}
+
 // ---- against the throwaway Qdrant (Docker) ----
 
 fn config_for(collection: &str) -> AppConfig {
