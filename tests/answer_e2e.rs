@@ -465,3 +465,79 @@ async fn an_empty_collection_is_an_unable_answer_and_the_model_is_never_asked() 
         .stdout(predicate::str::starts_with("Unable to answer: "))
         .stderr("");
 }
+
+// ---- the local provider ----
+
+// The local server: embeddings from the hash provider and one answer from the chat model.
+async fn local_ai(chat: ResponseTemplate) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with(HashEmbeddings)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(chat)
+        .expect(1)
+        .mount(&server)
+        .await;
+    server
+}
+
+// The binary with the local provider and no Azure setting at all.
+fn local_machinery(folder: &TempDir, server: &MockServer, collection: &str) -> Command {
+    let mut command = assert_cmd::cargo::cargo_bin_cmd!("machinery-doc-query");
+    command
+        .current_dir(folder.path())
+        .env_clear()
+        .env("EMBEDDING_PROVIDER", "local")
+        .env("LOCAL_AI_URL", format!("{}/v1", server.uri()))
+        .env("LOCAL_EMBEDDING_MODEL", "embed-local")
+        .env("LOCAL_CHAT_MODEL", "chat-local")
+        .env("EMBEDDING_DIMENSIONS", HASH_SIZE.to_string())
+        .env("QDRANT_URL", qdrant_url())
+        .env("QDRANT_COLLECTION", collection);
+    command
+}
+
+// The whole point of the local provider: ingest and query with no Azure setting. The
+// documents are embedded as they are, and only the question goes behind the query prefix.
+#[tokio::test]
+async fn ingest_and_query_work_with_the_local_provider() {
+    let folder = tempfile::tempdir().unwrap();
+    let server = local_ai(model_says(&drain_answer())).await;
+
+    local_machinery(&folder, &server, "answer_local")
+        .args(["ingest", "--input-dir"])
+        .arg(fixtures_dir())
+        .assert()
+        .success();
+    local_machinery(&folder, &server, "answer_local")
+        .args(["query", "How do I drain the boiler?"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Open the drain valve."));
+
+    let requests = server.received_requests().await.unwrap();
+    let embedded: Vec<String> = requests
+        .iter()
+        .filter(|request| request.url.path() == "/v1/embeddings")
+        .flat_map(|request| {
+            let body: Value = request.body_json().unwrap();
+            body["input"].as_array().unwrap().clone()
+        })
+        .map(|text| text.as_str().unwrap().to_string())
+        .collect();
+    // ingest sends the documents first, then query sends the question
+    let (question, documents) = embedded.split_last().unwrap();
+    assert!(
+        question.starts_with("Instruct: ")
+            && question.ends_with("\nQuery: How do I drain the boiler?"),
+        "got {question:?}"
+    );
+    assert!(
+        documents.iter().all(|text| !text.contains("Instruct: ")),
+        "{documents:?}"
+    );
+}

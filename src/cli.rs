@@ -3,6 +3,7 @@ use crate::{
         azure_chat::AzureChatProvider,
         azure_provider::{AzureOpenAiProvider, DEFAULT_REQUEST_TIMEOUT},
         hash_provider::HashProvider,
+        local_provider::LocalProvider,
         provider::{ChatProvider, Provider},
         retry::RetryPolicy,
     },
@@ -29,6 +30,8 @@ pub enum ProviderKind {
     /// Vectors made from a hash of the text, with no model: for tests and offline use. There
     /// is no chat model either, so a query prints the passages only.
     Hash,
+    /// Embeddings and answers from your own server with an OpenAI-compatible API.
+    Local,
 }
 
 impl Display for ProviderKind {
@@ -36,6 +39,7 @@ impl Display for ProviderKind {
         match self {
             ProviderKind::Azure => f.write_str("azure"),
             ProviderKind::Hash => f.write_str("hash"),
+            ProviderKind::Local => f.write_str("local"),
         }
     }
 }
@@ -153,8 +157,8 @@ pub struct ConnectionArgs {
     /// vectors from different providers cannot be compared.
     #[arg(long, env = "EMBEDDING_PROVIDER", value_enum, default_value_t = ProviderKind::Azure)]
     pub provider_kind: ProviderKind,
-    /// Seconds one request to Azure OpenAI, for embeddings or for an answer, may take before it
-    /// counts as timed out (azure provider)
+    /// Seconds one request to a model, for embeddings or for an answer, may take before it
+    /// counts as timed out (azure and local providers)
     #[arg(
         long,
         env = "EMBEDDING_REQUEST_TIMEOUT_SECS",
@@ -162,8 +166,8 @@ pub struct ConnectionArgs {
         value_parser = clap::value_parser!(u64).range(1..)
     )]
     pub request_timeout_secs: u64,
-    /// How many times a timed out or dropped request to Azure OpenAI, for embeddings or for an
-    /// answer, is tried (azure provider)
+    /// How many times a timed out or dropped request to a model, for embeddings or for an
+    /// answer, is tried (azure and local providers)
     #[arg(
         long,
         env = "EMBEDDING_MAX_ATTEMPTS",
@@ -171,6 +175,15 @@ pub struct ConnectionArgs {
         value_parser = clap::value_parser!(u32).range(1..)
     )]
     pub max_attempts: u32,
+    /// Address of your own model server, for example http://127.0.0.1:8080/v1 (local provider)
+    #[arg(long, env = "LOCAL_AI_URL")]
+    pub local_ai_url: Option<String>,
+    /// Name of the embedding model on that server (local provider)
+    #[arg(long, env = "LOCAL_EMBEDDING_MODEL")]
+    pub local_embedding_model: Option<String>,
+    /// Name of the chat model on that server (local provider)
+    #[arg(long, env = "LOCAL_CHAT_MODEL")]
+    pub local_chat_model: Option<String>,
 }
 
 pub async fn open_cli() -> Result<()> {
@@ -271,21 +284,53 @@ fn build_provider(
         ProviderKind::Hash => Provider::Hash(HashProvider {
             dimensions: app_config.embedding_dimensions,
         }),
+        ProviderKind::Local => Provider::Local(LocalProvider::new(
+            AzureOpenAiProvider::local(
+                &app_config.local_ai_url,
+                app_config.local_embedding_model.clone(),
+                app_config.embedding_dimensions,
+                batch_size,
+            )
+            .with_request_timeout(app_config.request_timeout)
+            .with_retry_policy(RetryPolicy {
+                max_attempts: app_config.max_attempts,
+                ..Default::default()
+            }),
+        )),
     }
 }
 
-fn build_chat_provider(app_config: &AppConfig) -> AzureChatProvider {
-    AzureChatProvider::new(
-        &app_config.azure_openai_endpoint,
-        &app_config.azure_openai_api_key,
-        &app_config.azure_openai_api_version,
-        app_config.azure_openai_chat_deployment.clone(),
-    )
-    .with_request_timeout(app_config.request_timeout)
-    .with_retry_policy(RetryPolicy {
-        max_attempts: app_config.max_attempts,
-        ..Default::default()
-    })
+fn build_chat_provider(provider_kind: &ProviderKind, app_config: &AppConfig) -> AzureChatProvider {
+    let chat = match provider_kind {
+        ProviderKind::Local => AzureChatProvider::local(
+            &app_config.local_ai_url,
+            app_config.local_chat_model.clone(),
+        ),
+        // The hash provider has no chat model: what is built for it is never asked.
+        ProviderKind::Azure | ProviderKind::Hash => AzureChatProvider::new(
+            &app_config.azure_openai_endpoint,
+            &app_config.azure_openai_api_key,
+            &app_config.azure_openai_api_version,
+            app_config.azure_openai_chat_deployment.clone(),
+        ),
+    };
+    chat.with_request_timeout(app_config.request_timeout)
+        .with_retry_policy(RetryPolicy {
+            max_attempts: app_config.max_attempts,
+            ..Default::default()
+        })
+}
+
+/// What doctor calls the two models it asks, embeddings first: the local models, or the Azure
+/// deployments.
+fn model_names<'a>(provider_kind: &ProviderKind, config: &'a AppConfig) -> (&'a str, &'a str) {
+    match provider_kind {
+        ProviderKind::Local => (&config.local_embedding_model, &config.local_chat_model),
+        ProviderKind::Azure | ProviderKind::Hash => (
+            &config.azure_openai_embedding_deployment,
+            &config.azure_openai_chat_deployment,
+        ),
+    }
 }
 
 async fn process_query(
@@ -303,7 +348,7 @@ async fn process_query(
     let provider = build_provider(&provider_kind, &app_config, DEFAULT_BATCH_SIZE);
     let collection = &app_config.qdrant_collection;
     let chunks = run(&question, &store, collection, &provider, top_k as u64).await?;
-    let chat = build_chat_provider(&app_config);
+    let chat = build_chat_provider(&provider_kind, &app_config);
     let output = query_output(&question, &chunks, &provider_kind, retrieval_only, &chat).await?;
     if let Some(note) = output.stderr {
         eprintln!("{}", note);
@@ -339,7 +384,7 @@ async fn query_output<C: ChatProvider>(
             stdout: format!("Provider: {}\n{}", provider_kind, render_chunks(chunks)),
             stderr: None,
         }),
-        (false, ProviderKind::Azure) => {
+        (false, ProviderKind::Azure) | (false, ProviderKind::Local) => {
             let reply = answer_from_chunks(question, chunks, chat).await?;
             let render = render_answer(&reply);
             Ok(QueryOutput {
@@ -361,7 +406,7 @@ async fn process_doctor(connection: ConnectionArgs) -> Result<()> {
     let mut checks = doctor::check_settings(&found, &provider_kind);
 
     // The problems are reported above, so the config must not stop at the first one: only the
-    // Qdrant URL can stop it now. A missing Azure setting stays an empty string, and the plan
+    // Qdrant URL can stop it now. A missing model setting stays an empty string, and the plan
     // has skipped the checks that would use it.
     let config = AppConfig::new(connection, AzureUse::Nothing)
         .ok()
@@ -378,15 +423,17 @@ async fn process_doctor(connection: ConnectionArgs) -> Result<()> {
     checks.push(match config_for(plan.embeddings, config.as_ref()) {
         Ok(config) => {
             let provider = build_provider(&provider_kind, config, DEFAULT_BATCH_SIZE);
-            doctor::check_embeddings(&provider, &config.azure_openai_embedding_deployment).await
+            let (embedding_model, _) = model_names(&provider_kind, config);
+            doctor::check_embeddings(&provider, embedding_model).await
         }
         Err(reason) => Check::skipped("Embeddings", reason),
     });
 
     checks.push(match config_for(plan.chat, config.as_ref()) {
         Ok(config) => {
-            let chat = build_chat_provider(config);
-            doctor::check_chat(&chat, &config.azure_openai_chat_deployment).await
+            let chat = build_chat_provider(&provider_kind, config);
+            let (_, chat_model) = model_names(&provider_kind, config);
+            doctor::check_chat(&chat, chat_model).await
         }
         Err(reason) => Check::skipped("Chat", reason),
     });
@@ -930,15 +977,20 @@ mod tests {
     }
 
     // With a chat model, what is printed is the answer and nothing but the answer.
+    #[rstest]
+    #[case::azure(ProviderKind::Azure)]
+    #[case::local(ProviderKind::Local)]
     #[tokio::test]
-    async fn the_answer_is_what_a_query_prints_when_the_model_can_be_asked() {
+    async fn the_answer_is_what_a_query_prints_when_the_model_can_be_asked(
+        #[case] provider_kind: ProviderKind,
+    ) {
         let chunks = vec![passage("a.pdf", 1, "Open the valve.")];
         let chat = replies_with(&one_step_reply());
 
         let output = query_output(
             "how do I drain the boiler?",
             &chunks,
-            &ProviderKind::Azure,
+            &provider_kind,
             false,
             &chat,
         )
@@ -1175,6 +1227,9 @@ mod tests {
             embedding_dimensions: 8,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             max_attempts: 5,
+            local_ai_url: String::new(),
+            local_chat_model: String::new(),
+            local_embedding_model: String::new(),
         }
     }
 
@@ -1234,6 +1289,71 @@ mod tests {
         assert_eq!(vectors.len(), 1);
     }
 
+    // The settings of a run with the local provider, built the way a command builds them.
+    fn local_config(server: &str) -> AppConfig {
+        let args = ConnectionArgs {
+            endpoint: None,
+            api_key: None,
+            api_version: "2024-08-01-preview".to_string(),
+            embedding_deployment: None,
+            chat_deployment: None,
+            qdrant_url: "http://localhost:6334".to_string(),
+            qdrant_api_key: None,
+            qdrant_collection: "machinery_docs".to_string(),
+            embedding_dimensions: 8,
+            provider_kind: ProviderKind::Local,
+            request_timeout_secs: 120,
+            max_attempts: 5,
+            local_ai_url: Some(format!("{server}/v1")),
+            local_embedding_model: Some("embed-local".to_string()),
+            local_chat_model: Some("chat-local".to_string()),
+        };
+        AppConfig::new(args, AzureUse::Nothing).unwrap()
+    }
+
+    #[tokio::test]
+    async fn build_provider_sends_local_texts_to_the_local_server_and_model() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "object": "list", "model": "embed-local",
+                "data": [{"object": "embedding", "index": 0, "embedding": vec![0.0_f32; 8]}],
+                "usage": {"prompt_tokens": 1, "total_tokens": 1}
+            })))
+            .mount(&server)
+            .await;
+        let provider = build_provider(&ProviderKind::Local, &local_config(&server.uri()), 10);
+
+        provider.embed(&["some text"]).await.unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body: Value = requests[0].body_json().unwrap();
+        assert_eq!(body["model"], "embed-local");
+    }
+
+    // As for Azure: a server that never answers, a 150 ms timeout and 2 attempts.
+    #[tokio::test]
+    async fn build_provider_gives_the_local_provider_the_configured_timeout_and_attempts() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
+            .mount(&server)
+            .await;
+        let config = AppConfig {
+            request_timeout: Duration::from_millis(150),
+            max_attempts: 2,
+            ..local_config(&server.uri())
+        };
+        let provider = build_provider(&ProviderKind::Local, &config, 10);
+
+        let err = provider.embed(&["some text"]).await.unwrap_err();
+
+        assert!(err.to_string().contains("timed out"), "got: {err}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
     // ---- build_chat_provider ----
 
     // A chat completion with every field the client insists on.
@@ -1275,7 +1395,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let provider = build_chat_provider(&app_config(&server.uri()));
+        let provider = build_chat_provider(&ProviderKind::Azure, &app_config(&server.uri()));
 
         let reply = ask(&provider).await.unwrap();
 
@@ -1296,7 +1416,7 @@ mod tests {
             max_attempts: 2,
             ..app_config(&server.uri())
         };
-        let provider = build_chat_provider(&config);
+        let provider = build_chat_provider(&ProviderKind::Azure, &config);
 
         let err = ask(&provider).await.unwrap_err();
 
@@ -1326,6 +1446,9 @@ mod tests {
             provider_kind: ProviderKind::Azure,
             request_timeout_secs: 1,
             max_attempts: 1,
+            local_ai_url: None,
+            local_chat_model: None,
+            local_embedding_model: None,
         };
         let flags: Vec<&str> =
             crate::config::problems(&args, crate::config::AzureUse::EmbeddingsAndChat)

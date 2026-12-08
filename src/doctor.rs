@@ -280,6 +280,10 @@ pub fn plan(found: &[ConfigError], provider: &ProviderKind) -> Plan {
                 "AZURE_OPENAI_CHAT_DEPLOYMENT",
             ]),
         ),
+        ProviderKind::Local => (
+            azure_check(&["LOCAL_AI_URL", "LOCAL_EMBEDDING_MODEL"]),
+            azure_check(&["LOCAL_AI_URL", "LOCAL_CHAT_MODEL"]),
+        ),
     };
     Plan {
         qdrant: url_step,
@@ -752,6 +756,9 @@ mod tests {
             provider_kind,
             request_timeout_secs: 5,
             max_attempts: 1,
+            local_ai_url: None,
+            local_chat_model: None,
+            local_embedding_model: None,
         }
     }
 

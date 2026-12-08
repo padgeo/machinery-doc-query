@@ -439,6 +439,139 @@ async fn a_slow_azure_times_out_and_is_asked_once() {
     );
 }
 
+// ---- the local provider (no Docker needed: Qdrant is down in these) ----
+
+// The local server. Doctor has to ask each model once and no more, which is checked when the
+// server is dropped at the end of the test.
+async fn local_ai(embeddings: ResponseTemplate, chat: ResponseTemplate) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with(embeddings)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(chat)
+        .expect(1)
+        .mount(&server)
+        .await;
+    server
+}
+
+// The local provider, with the mock as the local server and no Azure setting at all.
+fn with_local(folder: &TempDir, server: &MockServer) -> Command {
+    let mut command = bare(folder, NO_QDRANT);
+    command
+        .env("EMBEDDING_PROVIDER", "local")
+        .env("LOCAL_AI_URL", format!("{}/v1", server.uri()))
+        .env("LOCAL_EMBEDDING_MODEL", "embed-local")
+        .env("LOCAL_CHAT_MODEL", "chat-local")
+        .env("EMBEDDING_DIMENSIONS", VECTOR_SIZE.to_string());
+    command
+}
+
+#[test]
+fn missing_local_settings_are_all_listed() {
+    let folder = tempfile::tempdir().unwrap();
+
+    let assert = bare(&folder, NO_QDRANT)
+        .env("EMBEDDING_PROVIDER", "local")
+        .arg("doctor")
+        .assert()
+        .code(1);
+
+    let stdout = stdout_of(&assert);
+    assert_eq!(lines_of(&stdout, "Settings").len(), 3, "{stdout}");
+    for variable in ["LOCAL_AI_URL", "LOCAL_EMBEDDING_MODEL", "LOCAL_CHAT_MODEL"] {
+        assert!(stdout.contains(variable), "{variable} is not in\n{stdout}");
+    }
+    assert!(!stdout.contains("AZURE_"), "{stdout}");
+    for name in ["Embeddings", "Chat"] {
+        let line = line_of(&stdout, name);
+        assert!(line.contains("settings are missing"), "{stdout}");
+    }
+}
+
+#[tokio::test]
+async fn the_local_provider_needs_no_azure_setting_and_asks_its_own_models() {
+    let folder = tempfile::tempdir().unwrap();
+    let server = local_ai(
+        embeddings_of(usize::from(VECTOR_SIZE)),
+        chat_answering(&a_valid_answer()),
+    )
+    .await;
+
+    // Qdrant is the one thing that is down.
+    let assert = with_local(&folder, &server)
+        .arg("doctor")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::starts_with("Error: 1 check failed."));
+
+    let stdout = stdout_of(&assert);
+    for (name, model) in [("Embeddings", "embed-local"), ("Chat", "chat-local")] {
+        let line = line_of(&stdout, name);
+        assert!(
+            line.starts_with("[ ok ]") && line.contains(model),
+            "{stdout}"
+        );
+    }
+}
+
+// The Azure settings may well still be in .env. Choosing local must not send anything to
+// Azure: the documents are meant to stay at home, and Azure costs money.
+#[tokio::test]
+async fn choosing_local_never_calls_azure_even_when_azure_is_configured() {
+    let folder = tempfile::tempdir().unwrap();
+    let server = local_ai(
+        embeddings_of(usize::from(VECTOR_SIZE)),
+        chat_answering(&a_valid_answer()),
+    )
+    .await;
+    let azure = MockServer::start().await;
+
+    with_local(&folder, &server)
+        .env("AZURE_OPENAI_ENDPOINT", azure.uri())
+        .env("AZURE_OPENAI_API_KEY", API_KEY)
+        .env("AZURE_OPENAI_EMBEDDING_DEPLOYMENT", "emb-doc")
+        .env("AZURE_OPENAI_CHAT_DEPLOYMENT", "chat-doc")
+        .arg("doctor")
+        .assert()
+        .code(1);
+
+    let to_azure = azure.received_requests().await.unwrap();
+    assert!(to_azure.is_empty(), "Azure was called: {to_azure:?}");
+}
+
+// As with Azure, doctor shortens the wait and asks once. That only works if the settings
+// reach the local clients.
+#[tokio::test]
+async fn a_slow_local_server_times_out_and_each_model_is_asked_once() {
+    let folder = tempfile::tempdir().unwrap();
+    let slow = Duration::from_secs(3);
+    let server = local_ai(
+        embeddings_of(usize::from(VECTOR_SIZE)).set_delay(slow),
+        chat_answering(&a_valid_answer()).set_delay(slow),
+    )
+    .await;
+
+    let assert = with_local(&folder, &server)
+        .args(["doctor", "--request-timeout-secs", "1"])
+        .assert()
+        .code(1);
+
+    let stdout = stdout_of(&assert);
+    for name in ["Embeddings", "Chat"] {
+        let line = line_of(&stdout, name);
+        assert!(
+            line.starts_with("[FAIL]") && line.contains("timed out"),
+            "{stdout}"
+        );
+    }
+}
+
 // ---- against the throwaway Qdrant (Docker) ----
 
 fn config_for(collection: &str) -> AppConfig {
@@ -455,6 +588,9 @@ fn config_for(collection: &str) -> AppConfig {
         provider_kind: ProviderKind::Hash,
         request_timeout_secs: 5,
         max_attempts: 1,
+        local_ai_url: None,
+        local_chat_model: None,
+        local_embedding_model: None,
     };
     AppConfig::new(args, AzureUse::Nothing).expect("a config without Azure")
 }

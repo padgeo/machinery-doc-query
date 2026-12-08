@@ -18,6 +18,9 @@ pub struct AppConfig {
     pub embedding_dimensions: u16,
     pub request_timeout: Duration,
     pub max_attempts: u32,
+    pub local_ai_url: String,
+    pub local_embedding_model: String,
+    pub local_chat_model: String,
 }
 
 fn redacted<T>(_: &T, f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -33,9 +36,9 @@ impl TryFrom<ConnectionArgs> for AppConfig {
     }
 }
 
-/// What a command asks of Azure OpenAI. It decides which Azure settings have to be set: the
-/// offline hash provider needs none, and a command that never writes an answer needs no chat
-/// deployment.
+/// What a command asks of the models, of Azure OpenAI or of the local server. It decides which
+/// of the provider's settings have to be set: the offline hash provider needs none, and a
+/// command that never writes an answer needs no chat model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AzureUse {
     /// No call to Azure: the hash provider makes the vectors and no model writes an answer.
@@ -50,7 +53,7 @@ impl AzureUse {
     /// What `ingest` needs: it embeds the passages and never asks the chat model.
     pub fn for_ingest(provider: &ProviderKind) -> AzureUse {
         match provider {
-            ProviderKind::Azure => AzureUse::Embeddings,
+            ProviderKind::Azure | ProviderKind::Local => AzureUse::Embeddings,
             ProviderKind::Hash => AzureUse::Nothing,
         }
     }
@@ -59,8 +62,10 @@ impl AzureUse {
     /// asks the chat model to write an answer. The hash provider has no chat model.
     pub fn for_query(provider: &ProviderKind, retrieval_only: bool) -> AzureUse {
         match (provider, retrieval_only) {
-            (ProviderKind::Azure, false) => AzureUse::EmbeddingsAndChat,
-            (ProviderKind::Azure, true) => AzureUse::Embeddings,
+            (ProviderKind::Azure, false) | (ProviderKind::Local, false) => {
+                AzureUse::EmbeddingsAndChat
+            }
+            (ProviderKind::Azure, true) | (ProviderKind::Local, true) => AzureUse::Embeddings,
             (ProviderKind::Hash, false) => AzureUse::Nothing,
             (ProviderKind::Hash, true) => AzureUse::Nothing,
         }
@@ -69,17 +74,32 @@ impl AzureUse {
     /// What `doctor` checks: everything the provider can use.
     pub fn for_doctor(provider: &ProviderKind) -> AzureUse {
         match provider {
-            ProviderKind::Azure => AzureUse::EmbeddingsAndChat,
+            ProviderKind::Azure | ProviderKind::Local => AzureUse::EmbeddingsAndChat,
             ProviderKind::Hash => AzureUse::Nothing,
         }
     }
 }
 
-/// Every problem with `args` for a command that uses Azure like this, all at once. They come
-/// in a fixed order: the endpoint, the API key, the embedding deployment and the chat
-/// deployment (only the ones `azure` calls for), then the Qdrant URL. A setting that is empty
-/// or only spaces counts as missing. The list is empty when the settings are fine.
+/// Every problem with `args` for a command that uses the models like this, all at once. They
+/// come in a fixed order: the provider's settings (only the ones `azure` calls for), then the
+/// Qdrant URL. For Azure they are the endpoint, the API key, the embedding deployment and the
+/// chat deployment. For the local provider they are the server's URL, the embedding model and
+/// the chat model. A setting that is empty or only spaces counts as missing. The list is empty
+/// when the settings are fine.
 pub fn problems(args: &ConnectionArgs, azure: AzureUse) -> Vec<ConfigError> {
+    let mut errors = match args.provider_kind {
+        ProviderKind::Local => local_problems(args, azure),
+        // The hash provider asks for `AzureUse::Nothing`, so nothing is required of it here.
+        ProviderKind::Azure | ProviderKind::Hash => azure_problems(args, azure),
+    };
+    // The Qdrant URL is needed whatever the models are used for.
+    if let Err(e) = Url::parse(&args.qdrant_url) {
+        errors.push(ConfigError::InvalidQdrantUrl(args.qdrant_url.clone(), e));
+    }
+    errors
+}
+
+fn azure_problems(args: &ConnectionArgs, azure: AzureUse) -> Vec<ConfigError> {
     let needs_embeddings = matches!(azure, AzureUse::Embeddings | AzureUse::EmbeddingsAndChat);
     let needs_chat = azure == AzureUse::EmbeddingsAndChat;
     let mut errors = vec![];
@@ -111,9 +131,42 @@ pub fn problems(args: &ConnectionArgs, azure: AzureUse) -> Vec<ConfigError> {
             flag: "chat-deployment",
         });
     }
-    // The Qdrant URL is needed whatever Azure is used for.
-    if let Err(e) = Url::parse(&args.qdrant_url) {
-        errors.push(ConfigError::InvalidQdrantUrl(args.qdrant_url.clone(), e));
+    errors
+}
+
+fn local_problems(args: &ConnectionArgs, azure: AzureUse) -> Vec<ConfigError> {
+    let mut errors = vec![];
+    if azure == AzureUse::Nothing {
+        return errors;
+    }
+    match args.local_ai_url.as_deref() {
+        Some(url) if !url.trim().is_empty() => {
+            // `localhost:8080` parses, with `localhost` as its scheme, so check the scheme too.
+            let is_http =
+                Url::parse(url).is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"));
+            if !is_http {
+                errors.push(ConfigError::InvalidLocalAiUrl(url.to_owned()));
+            }
+        }
+        _ => errors.push(ConfigError::Missing {
+            field: "local_ai_url",
+            env_var: "LOCAL_AI_URL",
+            flag: "local-ai-url",
+        }),
+    }
+    if is_none_or_empty_or_space(&args.local_embedding_model) {
+        errors.push(ConfigError::Missing {
+            field: "local_embedding_model",
+            env_var: "LOCAL_EMBEDDING_MODEL",
+            flag: "local-embedding-model",
+        });
+    }
+    if azure == AzureUse::EmbeddingsAndChat && is_none_or_empty_or_space(&args.local_chat_model) {
+        errors.push(ConfigError::Missing {
+            field: "local_chat_model",
+            env_var: "LOCAL_CHAT_MODEL",
+            flag: "local-chat-model",
+        });
     }
     errors
 }
@@ -123,8 +176,8 @@ fn is_none_or_empty_or_space(input: &Option<String>) -> bool {
 }
 
 impl AppConfig {
-    /// The settings for a command that uses Azure like this, or the first of its `problems`.
-    /// An Azure setting the command does not use may be absent, and is left empty.
+    /// The settings for a command that uses the models like this, or the first of its
+    /// `problems`. A model setting the command does not use may be absent, and is left empty.
     pub fn new(args: ConnectionArgs, azure: AzureUse) -> Result<AppConfig, ConfigError> {
         if let Some(first) = problems(&args, azure).into_iter().next() {
             return Err(first);
@@ -143,6 +196,9 @@ impl AppConfig {
             embedding_dimensions: args.embedding_dimensions,
             request_timeout: Duration::from_secs(args.request_timeout_secs),
             max_attempts: args.max_attempts,
+            local_ai_url: args.local_ai_url.unwrap_or_default(),
+            local_embedding_model: args.local_embedding_model.unwrap_or_default(),
+            local_chat_model: args.local_chat_model.unwrap_or_default(),
         })
     }
 }
@@ -159,6 +215,8 @@ pub enum ConfigError {
     },
     #[error("invalid Qdrant URL {0:?}")]
     InvalidQdrantUrl(String, #[source] url::ParseError),
+    #[error("invalid local AI URL {0:?}: it has to start with http:// or https://")]
+    InvalidLocalAiUrl(String),
     #[error("ConfigError occurred: {0}")]
     Other(String),
 }
@@ -188,6 +246,9 @@ mod tests {
             provider_kind: Hash,
             request_timeout_secs: 120,
             max_attempts: 5,
+            local_ai_url: None,
+            local_chat_model: None,
+            local_embedding_model: None,
         }
     }
 
@@ -399,6 +460,7 @@ mod tests {
             .map(|problem| match problem {
                 ConfigError::Missing { field, .. } => *field,
                 ConfigError::InvalidQdrantUrl(..) => "qdrant_url",
+                ConfigError::InvalidLocalAiUrl(_) => "local_ai_url",
                 ConfigError::Other(_) => "other",
             })
             .collect()
@@ -430,6 +492,7 @@ mod tests {
     #[rstest]
     #[case::azure(ProviderKind::Azure, AzureUse::Embeddings)]
     #[case::hash(ProviderKind::Hash, AzureUse::Nothing)]
+    #[case::local(ProviderKind::Local, AzureUse::Embeddings)]
     fn ingest_needs_azure_for_the_embeddings_only(
         #[case] provider: ProviderKind,
         #[case] expected: AzureUse,
@@ -442,6 +505,8 @@ mod tests {
     #[case::azure_passages_only(ProviderKind::Azure, true, AzureUse::Embeddings)]
     #[case::hash_answer(ProviderKind::Hash, false, AzureUse::Nothing)]
     #[case::hash_passages_only(ProviderKind::Hash, true, AzureUse::Nothing)]
+    #[case::local_answer(ProviderKind::Local, false, AzureUse::EmbeddingsAndChat)]
+    #[case::local_passages_only(ProviderKind::Local, true, AzureUse::Embeddings)]
     fn query_needs_the_chat_model_only_to_write_an_answer(
         #[case] provider: ProviderKind,
         #[case] retrieval_only: bool,
@@ -453,6 +518,7 @@ mod tests {
     #[rstest]
     #[case::azure(ProviderKind::Azure, AzureUse::EmbeddingsAndChat)]
     #[case::hash(ProviderKind::Hash, AzureUse::Nothing)]
+    #[case::local(ProviderKind::Local, AzureUse::EmbeddingsAndChat)]
     fn doctor_checks_everything_the_provider_can_use(
         #[case] provider: ProviderKind,
         #[case] expected: AzureUse,
@@ -732,5 +798,113 @@ mod tests {
                 }
             }
         }
+    }
+
+    // ---- the local provider ----
+
+    // The local provider chosen, with its three settings and none of the Azure ones.
+    fn local_args() -> ConnectionArgs {
+        ConnectionArgs {
+            provider_kind: ProviderKind::Local,
+            local_ai_url: Some("http://127.0.0.1:8080/v1".to_string()),
+            local_embedding_model: Some("qwen3-embedding-4b".to_string()),
+            local_chat_model: Some("qwen-general".to_string()),
+            ..no_azure_settings()
+        }
+    }
+
+    #[test]
+    fn the_local_provider_needs_no_azure_setting() {
+        let found = problems(&local_args(), AzureUse::EmbeddingsAndChat);
+
+        assert!(found.is_empty(), "got {found:?}");
+    }
+
+    #[rstest]
+    #[case::url("LOCAL_AI_URL", "local-ai-url")]
+    #[case::embedding_model("LOCAL_EMBEDDING_MODEL", "local-embedding-model")]
+    #[case::chat_model("LOCAL_CHAT_MODEL", "local-chat-model")]
+    fn a_missing_local_setting_names_its_env_var_and_its_flag(
+        #[case] env_var: &str,
+        #[case] flag: &str,
+    ) {
+        let mut args = local_args();
+        match env_var {
+            "LOCAL_AI_URL" => args.local_ai_url = None,
+            "LOCAL_EMBEDDING_MODEL" => args.local_embedding_model = None,
+            _ => args.local_chat_model = None,
+        }
+
+        let found = problems(&args, AzureUse::EmbeddingsAndChat);
+
+        let named: Vec<(&str, &str)> = found
+            .iter()
+            .filter_map(|problem| match problem {
+                ConfigError::Missing { env_var, flag, .. } => Some((*env_var, *flag)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(named, [(env_var, flag)], "got {found:?}");
+    }
+
+    #[test]
+    fn a_blank_local_setting_counts_as_missing() {
+        let args = ConnectionArgs {
+            local_ai_url: Some("  ".to_string()),
+            ..local_args()
+        };
+
+        let found = problems(&args, AzureUse::EmbeddingsAndChat);
+
+        assert_eq!(found.len(), 1, "got {found:?}");
+        assert!(
+            found[0].to_string().contains("LOCAL_AI_URL"),
+            "got {found:?}"
+        );
+    }
+
+    #[test]
+    fn embedding_locally_needs_no_chat_model() {
+        let args = ConnectionArgs {
+            local_chat_model: None,
+            ..local_args()
+        };
+
+        let found = problems(&args, AzureUse::Embeddings);
+
+        assert!(found.is_empty(), "got {found:?}");
+    }
+
+    // To the URL parser `localhost:8080` is a URL whose scheme is `localhost`, so parsing
+    // alone does not catch a forgotten http://.
+    #[rstest]
+    #[case::name_without_scheme("localhost:8080/v1")]
+    #[case::address_without_scheme("127.0.0.1:8080/v1")]
+    #[case::not_a_url("not a url")]
+    fn a_local_url_that_is_not_http_is_reported(#[case] url: &str) {
+        let args = ConnectionArgs {
+            local_ai_url: Some(url.to_string()),
+            ..local_args()
+        };
+
+        let found = problems(&args, AzureUse::EmbeddingsAndChat);
+
+        assert_eq!(found.len(), 1, "got {found:?}");
+        let message = found[0].to_string();
+        assert!(message.contains(url), "the value is not shown: {message}");
+    }
+
+    // What is left in .env for the local server must not get in the way of Azure.
+    #[test]
+    fn azure_ignores_the_local_settings() {
+        let args = ConnectionArgs {
+            provider_kind: ProviderKind::Azure,
+            local_ai_url: Some("not a url".to_string()),
+            ..valid_connection_args()
+        };
+
+        let found = problems(&args, AzureUse::EmbeddingsAndChat);
+
+        assert!(found.is_empty(), "got {found:?}");
     }
 }
