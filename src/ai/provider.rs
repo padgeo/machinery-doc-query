@@ -1,11 +1,17 @@
 use serde_json::Value;
 
-use crate::ai::{azure_provider::AzureOpenAiProvider, hash_provider::HashProvider, prompt::Prompt};
+use crate::ai::{
+    azure_provider::AzureOpenAiProvider, hash_provider::HashProvider,
+    local_provider::LocalProvider, prompt::Prompt,
+};
 
 pub trait EmbeddingProvider {
     fn embedded_dimensions(&self) -> u16;
     #[allow(async_fn_in_trait)]
     async fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, ProviderError>;
+    fn query_prefix(&self) -> &str {
+        ""
+    }
 }
 
 pub trait ChatProvider {
@@ -42,6 +48,7 @@ pub enum Provider {
     Hash(HashProvider),
     // Boxed because of clippy wanring: clippy::large_enum_variant
     Azure(Box<AzureOpenAiProvider>),
+    Local(LocalProvider),
 }
 
 impl EmbeddingProvider for Provider {
@@ -49,6 +56,7 @@ impl EmbeddingProvider for Provider {
         match self {
             Provider::Hash(hash) => hash.embed(texts).await,
             Provider::Azure(azure) => azure.embed(texts).await,
+            Provider::Local(local) => local.embed(texts).await,
         }
     }
 
@@ -56,6 +64,15 @@ impl EmbeddingProvider for Provider {
         match self {
             Provider::Hash(hash) => hash.embedded_dimensions(),
             Provider::Azure(azure) => azure.embedded_dimensions(),
+            Provider::Local(local) => local.embedded_dimensions(),
+        }
+    }
+
+    fn query_prefix(&self) -> &str {
+        match self {
+            Provider::Hash(hash) => hash.query_prefix(),
+            Provider::Azure(azure) => azure.query_prefix(),
+            Provider::Local(local) => local.query_prefix(),
         }
     }
 }

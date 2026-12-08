@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use async_openai::{
     Client,
-    config::AzureConfig,
+    config::{AzureConfig, Config, OpenAIConfig},
     error::OpenAIError::{self, Reqwest},
     types::embeddings::{CreateEmbeddingRequestArgs, CreateEmbeddingResponse, EmbeddingInput},
 };
@@ -28,7 +28,7 @@ pub enum RequestError {
 pub struct AzureOpenAiProvider {
     dimensions: u16,
     batch_size: u16,
-    client: Client<AzureConfig>,
+    client: Client<Box<dyn Config>>,
     deployment: String,
     retry_policy: RetryPolicy,
     request_timeout: Duration,
@@ -43,11 +43,31 @@ impl AzureOpenAiProvider {
         dimensions: u16,
         batch_size: u16,
     ) -> Self {
+        let config = AzureConfig::new()
+            .with_api_base(endpoint.trim_end_matches('/'))
+            .with_api_key(api_key)
+            .with_api_version(api_version)
+            .with_deployment_id(&deployment);
+
         Self {
-            client: Self::connect_client(endpoint, api_key, api_version, &deployment),
+            client: Client::with_config(Box::new(config)),
             deployment,
             dimensions,
             batch_size: batch_size.max(1), // place lower limit to prevent panic
+            retry_policy: RetryPolicy::default(),
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+        }
+    }
+
+    pub fn local(base_url: &str, deployment: String, dimensions: u16, batch_size: u16) -> Self {
+        let config = OpenAIConfig::new()
+            .with_api_base(base_url.trim_end_matches('/'))
+            .with_api_key("local"); // ignored by llama.cpp, and stops OPENAI_API_KEY being sent
+        Self {
+            dimensions,
+            batch_size: batch_size.max(1),
+            client: Client::with_config(Box::new(config)),
+            deployment,
             retry_policy: RetryPolicy::default(),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
         }
@@ -64,21 +84,6 @@ impl AzureOpenAiProvider {
     pub fn with_request_timeout(mut self, request_timeout: Duration) -> Self {
         self.request_timeout = request_timeout;
         self
-    }
-
-    pub fn connect_client(
-        endpoint: &str,
-        api_key: &str,
-        api_version: &str,
-        deployment: &str,
-    ) -> Client<AzureConfig> {
-        Client::with_config(
-            AzureConfig::new()
-                .with_api_base(endpoint.trim_end_matches('/'))
-                .with_api_key(api_key)
-                .with_api_version(api_version)
-                .with_deployment_id(deployment),
-        )
     }
 
     pub async fn embed_batch(&self, batch: &[&str]) -> Result<Vec<Vec<f32>>, ProviderError> {
@@ -783,5 +788,70 @@ mod tests {
         assert_eq!(firsts, vec![0.0, 1.0, 2.0, 3.0]);
         // batch 1 once, batch 2 twice (the timed out try, then the retry)
         assert_eq!(input_sizes(&server).await, vec![2, 2, 2]);
+    }
+
+    // ---- the local server ----
+    //
+    // llama.cpp behind llama-swap speaks the plain OpenAI API: one path for every model,
+    // the model named in the body, a bearer token and no `api-version`.
+
+    const LOCAL_MODEL: &str = "qwen3-embedding-4b";
+    const LOCAL_EMBEDDINGS_PATH: &str = "/v1/embeddings";
+
+    async fn local_echo_server() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(LOCAL_EMBEDDINGS_PATH))
+            .respond_with(EchoEmbeddings {
+                dimensions: 4,
+                shuffled: false,
+            })
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn local_provider_at(base_url: &str, batch_size: u16) -> AzureOpenAiProvider {
+        AzureOpenAiProvider::local(base_url, LOCAL_MODEL.to_owned(), 4, batch_size)
+    }
+
+    // The texts go out exactly as given: this is how documents are embedded, and the query
+    // prefix is for questions only. The stand-in key stops OPENAI_API_KEY, a real secret,
+    // from being sent to the local server.
+    #[rstest]
+    #[case::plain("/v1")]
+    #[case::trailing_slash("/v1/")]
+    #[tokio::test]
+    async fn a_local_request_uses_the_openai_shape_and_no_azure_extras(#[case] base: &str) {
+        let server = local_echo_server().await;
+
+        local_provider_at(&format!("{}{base}", server.uri()), 10)
+            .embed(&strs(&texts(2)))
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].url.path(), LOCAL_EMBEDDINGS_PATH);
+        assert_eq!(requests[0].url.query(), None);
+        assert_eq!(requests[0].headers["authorization"], "Bearer local");
+        assert!(!requests[0].headers.contains_key("api-key"));
+        let body: Value = requests[0].body_json().unwrap();
+        assert_eq!(body["model"], LOCAL_MODEL);
+        assert_eq!(body["input"], json!(["text-0", "text-1"]));
+    }
+
+    // `--batch-size 0` can be typed, and splitting texts into batches of none panics.
+    #[tokio::test]
+    async fn a_local_batch_size_of_zero_is_treated_as_one() {
+        let server = local_echo_server().await;
+
+        let vectors = local_provider_at(&format!("{}/v1", server.uri()), 0)
+            .embed(&strs(&texts(2)))
+            .await
+            .unwrap();
+
+        assert_eq!(vectors.len(), 2);
+        assert_eq!(input_sizes(&server).await, vec![1, 1]);
     }
 }

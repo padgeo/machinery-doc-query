@@ -20,8 +20,11 @@ pub async fn embed_question<P: EmbeddingProvider>(
     if question.trim().is_empty() {
         bail!("Question was empty")
     }
-
-    let mut vectors = provider.embed(&[question]).await.context("Embed failed")?;
+    let full_question = format!("{}{}", provider.query_prefix(), question);
+    let mut vectors = provider
+        .embed(&[full_question.as_str()])
+        .await
+        .context("Embed failed")?;
 
     if vectors.len() != 1 {
         bail!("Embed result should have len 1, but was {}", vectors.len());
@@ -221,6 +224,56 @@ mod tests {
                 .contains(&format!("{size} numbers, expected 4")),
             "got {err:#}"
         );
+    }
+
+    // A provider whose model wants an instruction in front of a question, and that
+    // remembers what it was asked to embed.
+    #[derive(Default)]
+    struct PrefixingProvider {
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl EmbeddingProvider for PrefixingProvider {
+        fn embedded_dimensions(&self) -> u16 {
+            4
+        }
+
+        async fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, ProviderError> {
+            self.asked
+                .lock()
+                .unwrap()
+                .extend(texts.iter().map(|text| text.to_string()));
+            Ok(vec![vec![0.0; 4]; texts.len()])
+        }
+
+        fn query_prefix(&self) -> &str {
+            "Find: "
+        }
+    }
+
+    #[tokio::test]
+    async fn the_question_is_embedded_behind_the_providers_query_prefix() {
+        let provider = PrefixingProvider::default();
+
+        embed_question(&provider, "how do I drain the boiler?")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *provider.asked.lock().unwrap(),
+            vec!["Find: how do I drain the boiler?"]
+        );
+    }
+
+    // With a prefix in front, a blank question no longer looks blank. It still is one.
+    #[tokio::test]
+    async fn a_query_prefix_does_not_make_a_blank_question_acceptable() {
+        let provider = PrefixingProvider::default();
+
+        let err = embed_question(&provider, "  ").await.unwrap_err();
+
+        assert!(err.to_string().contains("empty"), "got {err:#}");
+        assert!(provider.asked.lock().unwrap().is_empty());
     }
 
     // ---- run ----

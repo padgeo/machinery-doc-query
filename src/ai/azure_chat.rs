@@ -2,12 +2,13 @@ use std::time::Duration;
 
 use async_openai::{
     Client,
-    config::AzureConfig,
+    config::{AzureConfig, Config, OpenAIConfig},
     error::OpenAIError::{self, ApiError, Reqwest},
     types::chat::{
         ChatCompletionRequestMessage, ChatCompletionRequestSystemMessage,
         ChatCompletionRequestUserMessage, CreateChatCompletionRequestArgs,
-        CreateChatCompletionResponse, FinishReason, ResponseFormat, ResponseFormatJsonSchema,
+        CreateChatCompletionResponse, FinishReason, ReasoningEffort, ResponseFormat,
+        ResponseFormatJsonSchema,
     },
 };
 use serde_json::Value;
@@ -29,26 +30,39 @@ enum RequestError {
 }
 
 pub struct AzureChatProvider {
-    client: Client<AzureConfig>,
+    client: Client<Box<dyn Config>>,
     deployment: String,
     retry_policy: RetryPolicy,
     request_timeout: Duration,
+    reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl AzureChatProvider {
     pub fn new(endpoint: &str, api_key: &str, api_version: &str, deployment: String) -> Self {
-        let client = Client::with_config(
-            AzureConfig::new()
-                .with_api_base(endpoint.trim_end_matches('/'))
-                .with_api_key(api_key)
-                .with_api_version(api_version)
-                .with_deployment_id(&deployment),
-        );
+        let config = AzureConfig::new()
+            .with_api_base(endpoint.trim_end_matches('/'))
+            .with_api_key(api_key)
+            .with_api_version(api_version)
+            .with_deployment_id(&deployment);
         Self {
-            client,
+            client: Client::with_config(Box::new(config)),
             deployment,
             retry_policy: RetryPolicy::default(),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            reasoning_effort: None,
+        }
+    }
+
+    pub fn local(base_url: &str, deployment: String) -> Self {
+        let config = OpenAIConfig::new()
+            .with_api_base(base_url.trim_end_matches('/'))
+            .with_api_key("local"); // ignored by llama.cpp, and stops OPENAI_API_KEY being sent
+        Self {
+            client: Client::with_config(Box::new(config)),
+            deployment,
+            retry_policy: RetryPolicy::default(),
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            reasoning_effort: Some(ReasoningEffort::None),
         }
     }
 
@@ -75,18 +89,26 @@ impl AzureChatProvider {
             ChatCompletionRequestSystemMessage::from(prompt.system.as_str()).into(),
             ChatCompletionRequestUserMessage::from(prompt.user.as_str()).into(),
         ];
-        let request = CreateChatCompletionRequestArgs::default()
+
+        let response_format = ResponseFormat::JsonSchema {
+            json_schema: ResponseFormatJsonSchema {
+                description: None,
+                name: schema_name.to_owned(),
+                schema: schema.clone(),
+                strict: Some(true),
+            },
+        };
+
+        let mut request_builder = CreateChatCompletionRequestArgs::default();
+        request_builder
             .model(&self.deployment)
             .messages(messages)
-            .response_format(ResponseFormat::JsonSchema {
-                json_schema: ResponseFormatJsonSchema {
-                    description: None,
-                    name: schema_name.to_owned(),
-                    schema: schema.clone(),
-                    strict: Some(true),
-                },
-            })
-            .build()?;
+            .response_format(response_format);
+
+        if let Some(reasoning) = self.reasoning_effort.clone() {
+            request_builder.reasoning_effort(reasoning);
+        }
+        let request = request_builder.build()?;
         self.client.chat().create(request).await
     }
 
@@ -644,5 +666,66 @@ mod tests {
         let bodies = sent_bodies(&server).await;
         assert_eq!(bodies.len(), 2);
         assert_eq!(bodies[0], bodies[1]);
+    }
+
+    // ---- the local server ----
+    //
+    // llama.cpp behind llama-swap speaks the plain OpenAI API: one path for every model,
+    // the model named in the body, a bearer token and no `api-version`.
+
+    const LOCAL_MODEL: &str = "qwen-general";
+    const LOCAL_CHAT_PATH: &str = "/v1/chat/completions";
+
+    async fn local_server() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(LOCAL_CHAT_PATH))
+            .respond_with(answering(ANSWER))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn local_provider_at(base_url: &str) -> AzureChatProvider {
+        AzureChatProvider::local(base_url, LOCAL_MODEL.to_string())
+    }
+
+    // The stand-in key matters: without it the client would send OPENAI_API_KEY, a real
+    // secret, to the local server.
+    #[rstest]
+    #[case::plain("/v1")]
+    #[case::trailing_slash("/v1/")]
+    #[tokio::test]
+    async fn a_local_request_uses_the_openai_shape_and_no_azure_extras(#[case] base: &str) {
+        let server = local_server().await;
+
+        let answer = ask(&local_provider_at(&format!("{}{base}", server.uri())))
+            .await
+            .unwrap();
+
+        assert_eq!(answer, ANSWER);
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].url.path(), LOCAL_CHAT_PATH);
+        assert_eq!(requests[0].url.query(), None);
+        assert_eq!(requests[0].headers["authorization"], "Bearer local");
+        assert!(!requests[0].headers.contains_key("api-key"));
+    }
+
+    // The local model thinks before it answers unless it is told not to, which turns a few
+    // seconds into more than a minute. Azure is sent no such thing: see
+    // the_request_carries_both_messages_and_the_strict_schema_and_nothing_else.
+    #[tokio::test]
+    async fn a_local_request_names_the_model_and_turns_thinking_off() {
+        let server = local_server().await;
+
+        ask(&local_provider_at(&format!("{}/v1", server.uri())))
+            .await
+            .unwrap();
+
+        let body = &sent_bodies(&server).await[0];
+        assert_eq!(body["model"], LOCAL_MODEL);
+        assert_eq!(body["reasoning_effort"], "none");
+        assert_eq!(body["response_format"]["json_schema"]["strict"], true);
     }
 }
