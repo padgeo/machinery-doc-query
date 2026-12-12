@@ -93,10 +93,7 @@ impl TryFrom<ScoredPoint> for RetrievedChunk {
 
 pub fn chunk_pages(source_file: &Path, pages: &[&str], options: &ChunkOptions) -> Vec<Chunk> {
     let mut result: Vec<Chunk> = Vec::new();
-    let mut end = 0;
-    let mut cursor = 0;
     let mut chunk_idx = 0;
-    let mut cut_point = 0;
 
     pages.iter().enumerate().for_each(|(i, p)| {
         let page_n = i + 1;
@@ -105,16 +102,14 @@ pub fn chunk_pages(source_file: &Path, pages: &[&str], options: &ChunkOptions) -
         if p.trim().is_empty() {
             return;
         }
-        cursor = 0;
-        cut_point = 0;
-        end = 0;
+        let mut cursor = 0;
 
         while cursor < p.len() {
-            end = p.floor_char_boundary(cursor + options.chunk_size);
+            let end = p.floor_char_boundary(cursor + options.chunk_size);
 
             // A window that reaches the end of the page has nothing after it, so it takes
             // everything: looking for a break there would drop whatever follows the last one.
-            cut_point = if end == p.len() {
+            let mut cut_point = if end == p.len() {
                 end
             } else {
                 cursor + find_break(&p[cursor..end])
