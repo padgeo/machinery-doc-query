@@ -11,10 +11,9 @@ use async_openai::{
     },
 };
 use serde_json::Value;
-use tokio::time::{error::Elapsed, timeout};
 
 use crate::ai::{
-    azure_provider::DEFAULT_REQUEST_TIMEOUT,
+    azure_provider::{DEFAULT_REQUEST_TIMEOUT, http_client},
     prompt::Prompt,
     provider::{ChatProvider, ProviderError},
     retry::{RetryPolicy, retry},
@@ -22,8 +21,8 @@ use crate::ai::{
 
 #[derive(Debug, thiserror::Error)]
 enum RequestError {
-    #[error("request timed out: {0}")]
-    Timeout(Elapsed),
+    #[error("request timed out: no answer within {0:?}")]
+    Timeout(Duration),
     #[error("{0}")]
     Api(OpenAIError),
 }
@@ -43,7 +42,8 @@ impl AzureChatProvider {
                 .with_api_key(api_key)
                 .with_api_version(api_version)
                 .with_deployment_id(&deployment),
-        );
+        )
+        .with_http_client(http_client(DEFAULT_REQUEST_TIMEOUT));
         Self {
             client,
             deployment,
@@ -61,6 +61,7 @@ impl AzureChatProvider {
 
     /// Replaces how long one request may take before it counts as timed out.
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.client = self.client.with_http_client(http_client(timeout));
         self.request_timeout = timeout;
         self
     }
@@ -135,13 +136,14 @@ impl AzureChatProvider {
         schema_name: &str,
         schema: &Value,
     ) -> Result<CreateChatCompletionResponse, RequestError> {
-        timeout(
-            self.request_timeout,
-            self.request_once(prompt, schema_name, schema),
-        )
-        .await
-        .map_err(RequestError::Timeout)?
-        .map_err(RequestError::Api)
+        self.request_once(prompt, schema_name, schema)
+            .await
+            .map_err(|error| match error {
+                Reqwest(why) if why.is_timeout() && !why.is_connect() => {
+                    RequestError::Timeout(self.request_timeout)
+                }
+                other => RequestError::Api(other),
+            })
     }
 
     fn is_transient(e: &RequestError) -> bool {

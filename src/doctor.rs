@@ -1,7 +1,7 @@
 //! The `doctor` command: checks the settings, Qdrant and Azure OpenAI one by one and says what
 //! to fix. Each check stands on its own, so one failure never hides another.
 
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout};
 
 use crate::{
     ai::{
@@ -15,15 +15,22 @@ use crate::{
 };
 use std::time::Duration;
 
-/// How long one request to Azure OpenAI may take when `doctor` makes it. `doctor` answers "is
-/// my setup right?", so it asks once and gives up after this long, however long the other
-/// commands are willing to wait.
+/// How long `doctor` waits for Azure OpenAI. `doctor` answers "is my setup right?", so it makes
+/// no retries of its own and gives up after this long, however long the other commands are
+/// willing to wait. The Azure library still retries rate limits and server errors in that time.
 pub const AZURE_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The timeout `doctor` gives each request to Azure: the one that was set with
 /// `--request-timeout-secs`, but never more than `AZURE_CHECK_TIMEOUT`.
 pub fn azure_timeout(configured: Duration) -> Duration {
     configured.min(AZURE_CHECK_TIMEOUT)
+}
+
+// The error of a check that `doctor` stopped waiting for. The library can wait for as long as
+// Azure asks before it tries again, which the limit on one request does not cover.
+fn gave_up() -> ProviderError {
+    let seconds = AZURE_CHECK_TIMEOUT.as_secs();
+    ProviderError::RequestFailed(format!("no answer within {seconds} s"))
 }
 
 /// Why the Embeddings check is not run with the hash provider.
@@ -447,7 +454,8 @@ pub async fn check_embeddings<P: EmbeddingProvider>(provider: &P, deployment: &s
 
     let started = Instant::now();
     // One short text, once: every request costs money.
-    match provider.embed(&["connection test"]).await {
+    let answer = timeout(AZURE_CHECK_TIMEOUT, provider.embed(&["connection test"])).await;
+    match answer.unwrap_or_else(|_| Err(gave_up())) {
         Ok(vectors) => match vectors.first() {
             Some(vector) => check(
                 Status::Ok,
@@ -510,7 +518,13 @@ pub async fn check_chat<C: ChatProvider>(chat: &C, deployment: &str) -> Check {
         &[],
     );
     let started = Instant::now();
-    match chat.complete(&prompt, SCHEMA_NAME, &answer_schema()).await {
+    let schema = answer_schema();
+    let answer = timeout(
+        AZURE_CHECK_TIMEOUT,
+        chat.complete(&prompt, SCHEMA_NAME, &schema),
+    )
+    .await;
+    match answer.unwrap_or_else(|_| Err(gave_up())) {
         Ok(reply) => match parse_answer(&reply) {
             Ok(_) => check(
                 Status::Ok,

@@ -1999,6 +1999,7 @@ dependencies = [
  "predicates",
  "printpdf",
  "qdrant-client",
+ "reqwest",
  "rstest",
  "schemars 1.2.2",
  "serde",

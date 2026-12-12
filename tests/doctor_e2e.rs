@@ -439,6 +439,27 @@ async fn a_slow_azure_times_out_and_is_asked_once() {
     );
 }
 
+// Azure can ask a client to wait before it tries again. doctor does not wait that long.
+#[tokio::test]
+async fn doctor_does_not_wait_as_long_as_azure_asks_it_to() {
+    let folder = tempfile::tempdir().unwrap();
+    let busy = ResponseTemplate::new(429)
+        .insert_header("retry-after", "60")
+        .set_body_json(json!({"error": {"message": "slow down", "type": "requests"}}));
+    let azure = azure(busy, chat_answering(&a_valid_answer())).await;
+    let started = std::time::Instant::now();
+
+    let assert = with_azure(&folder, &azure, NO_QDRANT, "doctor_busy")
+        .arg("doctor")
+        .assert()
+        .code(1);
+
+    assert!(started.elapsed() < Duration::from_secs(30));
+    let stdout = stdout_of(&assert);
+    let line = line_of(&stdout, "Embeddings");
+    assert!(line.contains("no answer within 10 s"), "{stdout}");
+}
+
 // ---- against the throwaway Qdrant (Docker) ----
 
 fn config_for(collection: &str) -> AppConfig {

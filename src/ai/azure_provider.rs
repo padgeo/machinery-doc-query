@@ -7,7 +7,6 @@ use async_openai::{
     types::embeddings::{CreateEmbeddingRequestArgs, CreateEmbeddingResponse, EmbeddingInput},
 };
 use thiserror::Error;
-use tokio::time::{error::Elapsed, timeout};
 
 use crate::ai::{
     provider::{EmbeddingProvider, ProviderError},
@@ -19,10 +18,19 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_mins(2);
 
 #[derive(Debug, Error)]
 pub enum RequestError {
-    #[error("Request timed out: {0}")]
-    Timeout(Elapsed),
+    #[error("Request timed out: no answer within {0:?}")]
+    Timeout(Duration),
     #[error("Request failed: {0}")]
     Function(OpenAIError),
+}
+
+/// An HTTP client that gives up on a request after `timeout`. The limit is on each request and
+/// not on all the tries async-openai makes, so our retries do not repeat its retries.
+pub(crate) fn http_client(timeout: Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .expect("an HTTP client")
 }
 
 pub struct AzureOpenAiProvider {
@@ -62,6 +70,7 @@ impl AzureOpenAiProvider {
 
     /// Replaces how long one request may take before it counts as timed out.
     pub fn with_request_timeout(mut self, request_timeout: Duration) -> Self {
+        self.client = self.client.with_http_client(http_client(request_timeout));
         self.request_timeout = request_timeout;
         self
     }
@@ -79,6 +88,7 @@ impl AzureOpenAiProvider {
                 .with_api_version(api_version)
                 .with_deployment_id(deployment),
         )
+        .with_http_client(http_client(DEFAULT_REQUEST_TIMEOUT))
     }
 
     pub async fn embed_batch(&self, batch: &[&str]) -> Result<Vec<Vec<f32>>, ProviderError> {
@@ -97,10 +107,12 @@ impl AzureOpenAiProvider {
         &self,
         batch: &[&str],
     ) -> Result<CreateEmbeddingResponse, RequestError> {
-        timeout(self.request_timeout, self.request_once(batch))
-            .await
-            .map_err(RequestError::Timeout)?
-            .map_err(RequestError::Function)
+        self.request_once(batch).await.map_err(|error| match error {
+            Reqwest(why) if why.is_timeout() && !why.is_connect() => {
+                RequestError::Timeout(self.request_timeout)
+            }
+            other => RequestError::Function(other),
+        })
     }
 
     /// Decides whether `retry` should try a failed request again.
@@ -109,7 +121,7 @@ impl AzureOpenAiProvider {
     /// (4 requests in total) with exponential backoff, honouring `Retry-After`.
     /// Retrying those here too would multiply the requests, so this only covers
     /// what the client leaves alone:
-    /// - timeouts, because the client has none (ours is in `attempt_request`)
+    /// - timeouts: the limit is on our HTTP client, and async-openai does not retry them
     /// - other transport errors, e.g. the server hanging up without answering or
     ///   cutting the response short
     ///
