@@ -104,8 +104,6 @@ pub fn check_citations(answer: StructuredAnswer, passages: &[RetrievedChunk]) ->
             sources: labels,
         };
 
-        //cited.push(positions);
-        //steps.push(answer_step);
         cited_steps.push(CitedAnswerStep {
             answer_step,
             cited: positions,

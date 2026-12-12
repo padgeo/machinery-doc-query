@@ -45,6 +45,7 @@ The chat deployment is set with `--chat-deployment` (`AZURE_OPENAI_CHAT_DEPLOYME
 
 - The warning check finds a warning by its label at the start of a line: WARNING, CAUTION or DANGER, in capitals or followed by a colon. A label after a bullet or a number (`• WARNING:`), or in the middle of a line, is not seen, and neither are other labels such as NOTE.
 - A warning the model paraphrased counts as left out, so the manual's wording is added after it.
+- A passage can end in the middle of a warning. The rest is taken from the passage that follows it, but only if that one was retrieved too; otherwise the warning is shown cut off. It can also stay cut off with a very small `--chunk-size`, or a `--chunk-overlap` of 1 to 15.
 - A model can cite the wrong passage. The program drops numbers that point at no passage (a step left with none is marked `[no source]`), but it cannot tell whether a number that points at a passage is the right one.
 
 ## Scaling and roadmap
