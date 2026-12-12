@@ -110,7 +110,7 @@ pub fn chunk_pages(source_file: &Path, pages: &[&str], options: &ChunkOptions) -
         end = 0;
 
         while cursor < p.len() {
-            end = safe_boundary(p, cursor + options.chunk_size);
+            end = p.floor_char_boundary(cursor + options.chunk_size);
 
             // A window that reaches the end of the page has nothing after it, so it takes
             // everything: looking for a break there would drop whatever follows the last one.
@@ -137,26 +137,10 @@ pub fn chunk_pages(source_file: &Path, pages: &[&str], options: &ChunkOptions) -
             }
             // The overlap is counted in bytes, so it can end inside a character (a ligature such as
             // 'ﬂ' takes three). Moving forward to the next boundary keeps the cursor moving forward.
-            cursor = next_boundary(p, cut_point.saturating_sub(options.overlap));
+            cursor = p.ceil_char_boundary(cut_point.saturating_sub(options.overlap));
         }
     });
     result
-}
-
-fn safe_boundary(s: &str, byte_idx: usize) -> usize {
-    let mut i = byte_idx.min(s.len());
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
-fn next_boundary(s: &str, byte_idx: usize) -> usize {
-    let mut i = byte_idx.min(s.len());
-    while i < s.len() && !s.is_char_boundary(i) {
-        i += 1;
-    }
-    i
 }
 
 fn find_break(s: &str) -> usize {
@@ -172,43 +156,6 @@ fn find_break(s: &str) -> usize {
 mod tests {
     use super::*;
     use rstest::rstest;
-
-    // ---- safe_boundary ----
-
-    #[test]
-    fn safe_boundary_within_ascii_is_unchanged() {
-        let s = "Turn off the main breaker.";
-        assert_eq!(safe_boundary(s, 10), 10);
-    }
-
-    #[test]
-    fn safe_boundary_clamps_to_string_length() {
-        let s = "short";
-        assert_eq!(safe_boundary(s, 999), s.len());
-    }
-
-    #[test]
-    fn safe_boundary_at_zero_stays_zero() {
-        let s = "anything";
-        assert_eq!(safe_boundary(s, 0), 0);
-    }
-
-    #[test]
-    fn safe_boundary_walks_back_out_of_a_multibyte_char() {
-        // "30°C": byte 0='3', 1='0', 2..4 = the 2-byte '°' (U+00B0), 4='C'.
-        // Byte 3 sits inside '°' and is not a valid boundary.
-        let s = "30\u{b0}C";
-        assert_eq!(s.len(), 5);
-        assert!(!s.is_char_boundary(3));
-        assert_eq!(safe_boundary(s, 3), 2);
-    }
-
-    #[test]
-    fn safe_boundary_already_on_a_multibyte_boundary_is_unchanged() {
-        let s = "30\u{b0}C";
-        assert_eq!(safe_boundary(s, 2), 2);
-        assert_eq!(safe_boundary(s, 4), 4);
-    }
 
     // ---- find_break ----
 
