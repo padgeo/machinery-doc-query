@@ -21,7 +21,9 @@ use machinery_doc_query::{
 use qdrant_client::{
     Qdrant,
     qdrant::{
-        CountPointsBuilder, ScrollPointsBuilder, point_id::PointIdOptions, vector_output::Vector,
+        CountPointsBuilder, CreateCollectionBuilder, Distance, ScrollPointsBuilder,
+        SparseVectorParamsBuilder, SparseVectorsConfigBuilder, VectorParamsBuilder,
+        VectorsConfigBuilder, point_id::PointIdOptions, vector_output::Vector,
     },
 };
 
@@ -634,4 +636,36 @@ async fn counting_the_points_of_a_missing_collection_is_an_error() {
     let store = QdrantStore::connect(qdrant_url(), None).unwrap();
 
     assert!(store.count_points("count_points_missing").await.is_err());
+}
+
+// Another program can leave a collection that this one cannot fill or search.
+#[tokio::test]
+async fn a_collection_without_a_plain_vector_is_refused() {
+    let mut named = VectorsConfigBuilder::default();
+    named.add_named_vector_params("text", VectorParamsBuilder::new(SIZE, Distance::Cosine));
+    client()
+        .create_collection(CreateCollectionBuilder::new("named_vectors").vectors_config(named))
+        .await
+        .unwrap();
+    let mut sparse = SparseVectorsConfigBuilder::default();
+    sparse.add_named_vector_params("words", SparseVectorParamsBuilder::default());
+    client()
+        .create_collection(
+            CreateCollectionBuilder::new("sparse_only").sparse_vectors_config(sparse),
+        )
+        .await
+        .unwrap();
+    let store = QdrantStore::connect(qdrant_url(), None).unwrap();
+
+    for name in ["named_vectors", "sparse_only"] {
+        let queried = store.verify_collection(name, SIZE).await;
+        let ingested = store.ensure_collection(name, SIZE, false).await;
+
+        for result in [queried, ingested] {
+            assert!(
+                matches!(result, Err(QdrantStoreError::NoPlainVector(_))),
+                "{name}: {result:?}"
+            );
+        }
+    }
 }

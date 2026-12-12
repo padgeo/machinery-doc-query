@@ -344,6 +344,9 @@ pub fn check_settings(found: &[ConfigError], provider: &ProviderKind) -> Vec<Che
 ///   `the collection "<name>" holds vectors of <actual> numbers, but EMBEDDING_DIMENSIONS is
 ///   <expected>`, hint `set EMBEDDING_DIMENSIONS=<actual>, or ingest again with
 ///   --recreate-collection to rebuild it with <expected>`.
+/// - It does not hold one plain vector per point, so another program made it: `Fail`, `the
+///   collection "<name>" has no plain vector, so it cannot be used`, hint `ingest again with
+///   --recreate-collection to rebuild it`.
 /// - It exists and is empty: `Warn`, `reachable at <url>; the collection "<name>" is empty`,
 ///   hint `run `machinery-doc-query ingest --input-dir <folder>``.
 /// - It holds passages: `Ok`, `reachable at <url>; the collection "<name>" holds 3 passages`
@@ -399,6 +402,11 @@ pub async fn check_qdrant(config: &AppConfig) -> Check {
             Some(&format!(
                 "set EMBEDDING_DIMENSIONS={actual}, or ingest again with --recreate-collection to rebuild it with {expected}"
             )),
+        ),
+        Err(QdrantStoreError::NoPlainVector(_)) => check(
+            Status::Fail,
+            format!("the collection \"{collection}\" has no plain vector, so it cannot be used"),
+            Some("ingest again with --recreate-collection to rebuild it"),
         ),
         Err(other) => check(
             Status::Fail,

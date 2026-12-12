@@ -11,7 +11,7 @@ use std::{
 };
 
 use assert_cmd::{Command, assert::Assert};
-use common::qdrant_url;
+use common::{client, qdrant_url};
 use machinery_doc_query::{
     chunk::Chunk,
     cli::{ConnectionArgs, ProviderKind},
@@ -20,6 +20,9 @@ use machinery_doc_query::{
     vector_store::qdrant::QdrantStore,
 };
 use predicates::prelude::*;
+use qdrant_client::qdrant::{
+    CreateCollectionBuilder, Distance, VectorParamsBuilder, VectorsConfigBuilder,
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use wiremock::{
@@ -674,4 +677,25 @@ async fn a_collection_name_qdrant_refuses_is_not_blamed_on_docker() {
         "got {:?}",
         check.hint
     );
+}
+
+// A collection with named vectors was made by another program: doctor says so and what to do.
+#[tokio::test]
+async fn a_collection_without_a_plain_vector_fails_with_a_hint() {
+    let mut named = VectorsConfigBuilder::default();
+    named.add_named_vector_params(
+        "text",
+        VectorParamsBuilder::new(u64::from(VECTOR_SIZE), Distance::Cosine),
+    );
+    client()
+        .create_collection(CreateCollectionBuilder::new("doctor_named").vectors_config(named))
+        .await
+        .unwrap();
+
+    let check = check_qdrant(&config_for("doctor_named")).await;
+
+    assert_eq!(check.status, Status::Fail, "{check:?}");
+    assert!(check.message.contains("has no plain vector"), "{check:?}");
+    let hint = check.hint.unwrap_or_default();
+    assert!(hint.contains("--recreate-collection"), "{hint}");
 }
