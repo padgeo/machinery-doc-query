@@ -1254,7 +1254,7 @@ mod tests {
 
     async fn ask(provider: &AzureChatProvider) -> Result<String, ProviderError> {
         let prompt = Prompt {
-            system: "rules".to_string(),
+            system: "rules",
             user: "question".to_string(),
         };
         provider

@@ -72,7 +72,7 @@ impl AzureChatProvider {
         schema: &Value,
     ) -> Result<CreateChatCompletionResponse, OpenAIError> {
         let messages: Vec<ChatCompletionRequestMessage> = vec![
-            ChatCompletionRequestSystemMessage::from(prompt.system.as_str()).into(),
+            ChatCompletionRequestSystemMessage::from(prompt.system).into(),
             ChatCompletionRequestUserMessage::from(prompt.user.as_str()).into(),
         ];
         let request = CreateChatCompletionRequestArgs::default()
@@ -210,7 +210,7 @@ mod tests {
 
     fn prompt() -> Prompt {
         Prompt {
-            system: "SYSTEM RULES".to_string(),
+            system: "SYSTEM RULES",
             user: "USER MESSAGE".to_string(),
         }
     }
