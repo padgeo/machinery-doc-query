@@ -38,6 +38,11 @@ pub enum Answer {
     Unable { reason: String },
 }
 
+pub struct CitedAnswerStep {
+    answer_step: AnswerStep,
+    cited: Vec<usize>,
+}
+
 const FALLBACK_REASON: &str = "No reason given.";
 const NO_STEPS_REASON: &str = "No steps given.";
 
@@ -64,9 +69,7 @@ pub fn check_citations(answer: StructuredAnswer, passages: &[RetrievedChunk]) ->
     }
 
     let mut sources: Vec<Source> = Vec::new();
-    let mut steps = Vec::new();
-    // For each step, the passages it cites (by position, each once), in the order of `steps`.
-    let mut cited = Vec::new();
+    let mut cited_steps: Vec<CitedAnswerStep> = Vec::new();
 
     for step in answer.steps {
         let mut labels = Vec::new();
@@ -95,18 +98,27 @@ pub fn check_citations(answer: StructuredAnswer, passages: &[RetrievedChunk]) ->
         }
         labels.sort_unstable();
         labels.dedup();
-        cited.push(positions);
-        steps.push(AnswerStep {
+        let answer_step = AnswerStep {
             instruction: step.instruction,
             warnings: step.warnings,
             sources: labels,
+        };
+
+        //cited.push(positions);
+        //steps.push(answer_step);
+        cited_steps.push(CitedAnswerStep {
+            answer_step,
+            cited: positions,
         });
     }
     // The citations are settled, so the warnings of the cited passages can be checked.
-    add_missing_warnings(&mut steps, &cited, passages);
+    add_missing_warnings(&mut cited_steps, passages);
     Answer::Steps {
         summary: answer.summary,
-        steps,
+        steps: cited_steps
+            .into_iter()
+            .map(|step| step.answer_step)
+            .collect(),
         sources,
     }
 }
@@ -119,40 +131,34 @@ fn passage_for(number: i64, passages: &[RetrievedChunk]) -> Option<usize> {
 
 /// Every warning of a cited passage has to be under a step that cites the passage. When none
 /// of those steps carries it, it goes to the first of them.
-fn add_missing_warnings(
-    steps: &mut [AnswerStep],
-    cited: &[Vec<usize>],
-    passages: &[RetrievedChunk],
-) {
+fn add_missing_warnings(cited_steps: &mut [CitedAnswerStep], passages: &[RetrievedChunk]) {
     // The passages that are cited, each once, in the order they are first cited. That is the
     // order of the sources, and it decides the order the added warnings come out in.
     let mut in_order_of_citation: Vec<usize> = Vec::new();
-    for &position in cited.iter().flatten() {
+    for &position in cited_steps.iter().flat_map(|step| &step.cited) {
         if !in_order_of_citation.contains(&position) {
             in_order_of_citation.push(position);
         }
     }
 
     for position in in_order_of_citation {
-        // The steps that cite this passage, as indexes into `steps`. Only they can carry its
-        // warnings, and the first of them gets the ones that are missing. The list is never
-        // empty: the passage is here because some step cites it.
-        let citing: Vec<usize> = (0..steps.len())
-            .filter(|&step| cited[step].contains(&position))
-            .collect();
         for found in find_warnings(&passages[position].chunk.text) {
-            // Does one of those steps already carry this warning? The warnings are read as they
-            // are now, so one that was just added counts, and a warning that stands in two
-            // overlapping passages is added once. Indexes and not references keep the borrow
-            // checker quiet: this read is over before the `push` below changes `steps`.
-            let carried = citing.iter().any(|&step| {
-                steps[step]
-                    .warnings
-                    .iter()
-                    .any(|warning| carries(warning, &found))
-            });
-            if !carried {
-                steps[citing[0]].warnings.push(found);
+            // Only a step that cites the passage can carry its warnings. The warnings are read as
+            // they are now, so one that was just added counts, and a warning that stands in two
+            // overlapping passages is added once.
+            let carried = cited_steps
+                .iter()
+                .filter(|step| step.cited.contains(&position))
+                .flat_map(|step| &step.answer_step.warnings)
+                .any(|warning| carries(warning, &found));
+            // The first of those steps gets a warning that is missing. There always is one: the
+            // passage is here because some step cites it.
+            if !carried
+                && let Some(first) = cited_steps
+                    .iter_mut()
+                    .find(|step| step.cited.contains(&position))
+            {
+                first.answer_step.warnings.push(found);
             }
         }
     }
