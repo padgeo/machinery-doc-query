@@ -1,8 +1,8 @@
 use qdrant_client::{
     Qdrant, QdrantError,
     qdrant::{
-        CreateCollectionBuilder, Distance, PointStruct, QueryPointsBuilder, UpsertPointsBuilder,
-        VectorParamsBuilder, vectors_config::Config,
+        CountPointsBuilder, CreateCollectionBuilder, Distance, PointStruct, QueryPointsBuilder,
+        UpsertPointsBuilder, VectorParamsBuilder, vectors_config::Config,
     },
 };
 use uuid::Uuid;
@@ -24,6 +24,10 @@ pub enum QdrantStoreError {
     QdrantProcessError(#[source] QdrantError),
     #[error("Qdrant vector size mismatch found: expected {expected} but found {actual}")]
     VectorSizeMismatch { expected: u64, actual: u64 },
+    #[error("Qdrant collection {0} does not hold one plain vector per point")]
+    NoPlainVector(String),
+    #[error("Qdrant answered a count request without a count")]
+    NoCount,
     #[error("Qdrant input error: {msg}")]
     InputError { msg: String },
     #[error("Qdrant returned a point that cannot be read: {0}")]
@@ -52,6 +56,20 @@ impl QdrantStore {
             .await
             .map(|_| ())
             .map_err(QdrantStoreError::QdrantProcessError)
+    }
+
+    /// How many points `collection` holds, counted exactly. It is an error when the
+    /// collection does not exist.
+    pub async fn count_points(&self, collection: &str) -> Result<u64, QdrantStoreError> {
+        let count = self
+            .client
+            .count(CountPointsBuilder::new(collection).exact(true))
+            .await
+            .map_err(QdrantStoreError::QdrantProcessError)?;
+        count
+            .result
+            .map(|counted| counted.count)
+            .ok_or(QdrantStoreError::NoCount)
     }
 
     pub async fn ensure_collection(
@@ -115,7 +133,7 @@ impl QdrantStore {
             .and_then(|vec_config| vec_config.config)
         {
             Some(Config::Params(vec_params)) => Ok(Some(vec_params.size)),
-            Some(Config::ParamsMap(map)) => Ok(map.map.values().next().map(|v| v.size)),
+            // Named vectors, or none at all. This program writes and searches neither.
             _ => Ok(None),
         }
     }
@@ -125,12 +143,11 @@ impl QdrantStore {
         collection_name: &str,
         expected: u64,
     ) -> Result<(), QdrantStoreError> {
-        if let Some(actual) = self.get_vector_size(collection_name).await?
-            && actual != expected
-        {
-            return Err(QdrantStoreError::VectorSizeMismatch { expected, actual });
+        match self.get_vector_size(collection_name).await? {
+            Some(actual) if actual == expected => Ok(()),
+            Some(actual) => Err(QdrantStoreError::VectorSizeMismatch { expected, actual }),
+            None => Err(QdrantStoreError::NoPlainVector(collection_name.to_owned())),
         }
-        Ok(())
     }
 
     async fn verify_collection_exists(

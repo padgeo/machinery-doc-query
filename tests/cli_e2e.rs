@@ -23,25 +23,40 @@ fn fixtures_dir() -> PathBuf {
 
 // The binary with exactly the settings given here. It runs in an empty folder with an
 // empty environment, so neither a .env file nor the variables of whoever runs the
-// tests can change what it does. The Azure settings are placeholders: the config asks
-// for them even when the hash provider is chosen.
+// tests can change what it does. It uses the hash provider, which needs no Azure setting.
 fn machinery(folder: &TempDir, qdrant_url: &str, collection: &str) -> Command {
     let mut command = assert_cmd::cargo::cargo_bin_cmd!("machinery-doc-query");
     command
         .current_dir(folder.path())
         .env_clear()
+        .env("QDRANT_URL", qdrant_url)
+        .env("QDRANT_COLLECTION", collection)
+        .env("EMBEDDING_PROVIDER", "hash")
+        .env("EMBEDDING_DIMENSIONS", HASH_SIZE.to_string());
+    command
+}
+
+// The binary with no Azure setting and no provider chosen: only what a test adds. Like
+// `machinery`, it runs in an empty folder with an empty environment.
+fn machinery_without_azure(folder: &TempDir, qdrant_url: &str) -> Command {
+    let mut command = assert_cmd::cargo::cargo_bin_cmd!("machinery-doc-query");
+    command
+        .current_dir(folder.path())
+        .env_clear()
+        .env("QDRANT_URL", qdrant_url)
+        .env("QDRANT_COLLECTION", "docs");
+    command
+}
+
+// The three Azure settings that embeddings need.
+fn with_the_embedding_settings(command: &mut Command) -> &mut Command {
+    command
         .env(
             "AZURE_OPENAI_ENDPOINT",
             "https://placeholder.openai.azure.com",
         )
         .env("AZURE_OPENAI_API_KEY", "placeholder")
         .env("AZURE_OPENAI_EMBEDDING_DEPLOYMENT", "placeholder")
-        .env("AZURE_OPENAI_CHAT_DEPLOYMENT", "placeholder")
-        .env("QDRANT_URL", qdrant_url)
-        .env("QDRANT_COLLECTION", collection)
-        .env("EMBEDDING_PROVIDER", "hash")
-        .env("EMBEDDING_DIMENSIONS", HASH_SIZE.to_string());
-    command
 }
 
 // Ingests tests/fixtures/pdfs with the real binary: two readable manuals (3 chunks in
@@ -109,6 +124,106 @@ fn ingest_with_qdrant_down_says_so_before_doing_any_work() {
         );
 }
 
+// ---- which settings a command needs (no Docker needed) ----
+
+// Nothing listens on port 1, so a command that got past its settings says it cannot reach
+// Qdrant. One that did not says which setting is missing.
+const GOT_PAST_THE_SETTINGS: &str = "Error: Cannot reach Qdrant at http://127.0.0.1:1";
+
+// The offline provider makes its own vectors, so it needs nothing from Azure.
+#[rstest]
+#[case::ingest(&["ingest", "--input-dir", "manuals"])]
+#[case::query(&["query", "how do I drain the boiler?"])]
+fn the_hash_provider_needs_no_azure_setting(#[case] args: &[&str]) {
+    let folder = tempfile::tempdir().unwrap();
+
+    machinery_without_azure(&folder, "http://127.0.0.1:1")
+        .env("EMBEDDING_PROVIDER", "hash")
+        .args(args)
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::starts_with(GOT_PAST_THE_SETTINGS));
+}
+
+// ingest embeds the passages and never asks the chat model.
+#[test]
+fn ingest_needs_no_chat_deployment() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut command = machinery_without_azure(&folder, "http://127.0.0.1:1");
+
+    with_the_embedding_settings(&mut command)
+        .args(["ingest", "--input-dir", "manuals"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::starts_with(GOT_PAST_THE_SETTINGS));
+}
+
+// Printing the passages asks for an embedding of the question and nothing else.
+#[test]
+fn query_retrieval_only_needs_no_chat_deployment() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut command = machinery_without_azure(&folder, "http://127.0.0.1:1");
+
+    with_the_embedding_settings(&mut command)
+        .args(["query", "how do I drain the boiler?", "--retrieval-only"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::starts_with(GOT_PAST_THE_SETTINGS));
+}
+
+// An answer is written by the chat model, so its deployment is needed. The advice names a
+// flag that exists.
+#[test]
+fn an_answer_needs_the_chat_deployment() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut command = machinery_without_azure(&folder, "http://127.0.0.1:1");
+
+    with_the_embedding_settings(&mut command)
+        .args(["query", "how do I drain the boiler?"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::starts_with(
+            "Error: missing azure_openai_chat_deployment: set the AZURE_OPENAI_CHAT_DEPLOYMENT environment variable, add it to .env or pass --chat-deployment",
+        ));
+}
+
+// With nothing set, the first thing to fix is the endpoint.
+#[test]
+fn with_no_azure_setting_at_all_the_first_missing_one_is_the_endpoint() {
+    let folder = tempfile::tempdir().unwrap();
+
+    machinery_without_azure(&folder, "http://127.0.0.1:1")
+        .args(["query", "how do I drain the boiler?"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::starts_with(
+            "Error: missing azure_openai_endpoint: set the AZURE_OPENAI_ENDPOINT environment variable, add it to .env or pass --endpoint",
+        ));
+}
+
+// A variable that is set to nothing (AZURE_OPENAI_API_KEY= in a .env file) is not a key.
+#[test]
+fn a_blank_api_key_counts_as_missing() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut command = machinery_without_azure(&folder, "http://127.0.0.1:1");
+
+    with_the_embedding_settings(&mut command)
+        .env("AZURE_OPENAI_API_KEY", "   ")
+        .env("AZURE_OPENAI_CHAT_DEPLOYMENT", "placeholder")
+        .args(["query", "how do I drain the boiler?"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::starts_with(
+            "Error: missing azure_openai_api_key: set the AZURE_OPENAI_API_KEY environment variable, add it to .env or pass --api-key",
+        ));
+}
+
 // ---- input that clap refuses (no Docker needed) ----
 
 // A usage error ends the command with exit code 2 before anything is connected. Nothing
@@ -131,12 +246,38 @@ fn input_clap_refuses_is_a_usage_error_before_anything_is_connected(#[case] args
         );
 }
 
+// ---- keys in --help (no Docker needed) ----
+
+// --help shows the name of an environment variable and, when it is set, its value. A key in the
+// environment, or in a .env file (which is loaded first), must not be printed there.
+#[rstest]
+#[case::ingest(&["ingest", "--help"])]
+#[case::query(&["query", "--help"])]
+#[case::doctor(&["doctor", "--help"])]
+fn help_does_not_print_the_keys_it_was_given(#[case] args: &[&str]) {
+    let folder = tempfile::tempdir().unwrap();
+
+    machinery(&folder, "http://127.0.0.1:1", "docs")
+        .env("AZURE_OPENAI_API_KEY", "azure-secret-value")
+        .env("QDRANT_API_KEY", "qdrant-secret-value")
+        .args(args)
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("AZURE_OPENAI_API_KEY")
+                .and(predicate::str::contains("QDRANT_API_KEY"))
+                .and(predicate::str::contains("azure-secret-value").not())
+                .and(predicate::str::contains("qdrant-secret-value").not()),
+        );
+}
+
 // ---- against the throwaway Qdrant ----
 
 // The stored text is the question, so it has the vector of the chunk it came from (the
 // hash provider gives equal texts equal vectors) and that chunk comes first with a
 // score of 1. The output is a header naming the provider, and then the results with
-// nothing in between (the question is not echoed back).
+// nothing in between (the question is not echoed back). --retrieval-only keeps stderr
+// empty: without it the hash provider says on stderr that it has no model to ask.
 #[tokio::test]
 async fn query_prints_the_stored_chunk_first_under_a_header_naming_the_provider() {
     let folder = tempfile::tempdir().unwrap();
@@ -149,7 +290,7 @@ async fn query_prints_the_stored_chunk_first_under_a_header_naming_the_provider(
         .expect("a chunk has text");
 
     let assert = machinery(&folder, qdrant_url(), "cli_exact")
-        .args(["query", text.as_str()])
+        .args(["query", text.as_str(), "--retrieval-only"])
         .assert()
         .success()
         .stderr("");
@@ -164,6 +305,24 @@ async fn query_prints_the_stored_chunk_first_under_a_header_naming_the_provider(
     );
     let indented = format!("   {first_line}");
     assert_eq!(lines.next(), Some(indented.as_str()));
+}
+
+// The hash provider has no chat model. A query prints the passages on stdout as it did
+// before there was a model, and a single line on stderr says why there is no answer.
+#[tokio::test]
+async fn query_with_the_hash_provider_prints_the_passages_and_a_note_on_stderr() {
+    let folder = tempfile::tempdir().unwrap();
+    ingest_fixtures(&folder, "cli_hash_note");
+
+    let assert = machinery(&folder, qdrant_url(), "cli_hash_note")
+        .args(["query", "how do I drain the boiler?"])
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with("Provider: hash\n1. "));
+
+    let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
+    assert_eq!(stderr.lines().count(), 1, "got {stderr:?}");
+    assert!(stderr.contains("hash"), "got {stderr:?}");
 }
 
 // --top-k reaches the search: with 3 passages stored, asking for 1 prints one.
@@ -205,7 +364,7 @@ async fn an_empty_collection_is_a_normal_answer() {
         .unwrap();
 
     machinery(&folder, qdrant_url(), "cli_empty")
-        .args(["query", "how do I drain the boiler?"])
+        .args(["query", "how do I drain the boiler?", "--retrieval-only"])
         .assert()
         .success()
         .stdout(

@@ -93,10 +93,7 @@ impl TryFrom<ScoredPoint> for RetrievedChunk {
 
 pub fn chunk_pages(source_file: &Path, pages: &[&str], options: &ChunkOptions) -> Vec<Chunk> {
     let mut result: Vec<Chunk> = Vec::new();
-    let mut end = 0;
-    let mut cursor = 0;
     let mut chunk_idx = 0;
-    let mut cut_point = 0;
 
     pages.iter().enumerate().for_each(|(i, p)| {
         let page_n = i + 1;
@@ -105,14 +102,18 @@ pub fn chunk_pages(source_file: &Path, pages: &[&str], options: &ChunkOptions) -
         if p.trim().is_empty() {
             return;
         }
-        cursor = 0;
-        cut_point = 0;
-        end = 0;
+        let mut cursor = 0;
 
         while cursor < p.len() {
-            end = safe_boundary(p, cursor + options.chunk_size);
+            let end = p.floor_char_boundary(cursor + options.chunk_size);
 
-            cut_point = cursor + find_break(&p[cursor..end]);
+            // A window that reaches the end of the page has nothing after it, so it takes
+            // everything: looking for a break there would drop whatever follows the last one.
+            let mut cut_point = if end == p.len() {
+                end
+            } else {
+                cursor + find_break(&p[cursor..end])
+            };
             if cut_point.saturating_sub(options.overlap) <= cursor {
                 cut_point = end;
             }
@@ -129,18 +130,12 @@ pub fn chunk_pages(source_file: &Path, pages: &[&str], options: &ChunkOptions) -
             if end == p.len() {
                 break;
             }
-            cursor = cut_point.saturating_sub(options.overlap);
+            // The overlap is counted in bytes, so it can end inside a character (a ligature such as
+            // 'ﬂ' takes three). Moving forward to the next boundary keeps the cursor moving forward.
+            cursor = p.ceil_char_boundary(cut_point.saturating_sub(options.overlap));
         }
     });
     result
-}
-
-fn safe_boundary(s: &str, byte_idx: usize) -> usize {
-    let mut i = byte_idx.min(s.len());
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
 }
 
 fn find_break(s: &str) -> usize {
@@ -156,43 +151,6 @@ fn find_break(s: &str) -> usize {
 mod tests {
     use super::*;
     use rstest::rstest;
-
-    // ---- safe_boundary ----
-
-    #[test]
-    fn safe_boundary_within_ascii_is_unchanged() {
-        let s = "Turn off the main breaker.";
-        assert_eq!(safe_boundary(s, 10), 10);
-    }
-
-    #[test]
-    fn safe_boundary_clamps_to_string_length() {
-        let s = "short";
-        assert_eq!(safe_boundary(s, 999), s.len());
-    }
-
-    #[test]
-    fn safe_boundary_at_zero_stays_zero() {
-        let s = "anything";
-        assert_eq!(safe_boundary(s, 0), 0);
-    }
-
-    #[test]
-    fn safe_boundary_walks_back_out_of_a_multibyte_char() {
-        // "30°C": byte 0='3', 1='0', 2..4 = the 2-byte '°' (U+00B0), 4='C'.
-        // Byte 3 sits inside '°' and is not a valid boundary.
-        let s = "30\u{b0}C";
-        assert_eq!(s.len(), 5);
-        assert!(!s.is_char_boundary(3));
-        assert_eq!(safe_boundary(s, 3), 2);
-    }
-
-    #[test]
-    fn safe_boundary_already_on_a_multibyte_boundary_is_unchanged() {
-        let s = "30\u{b0}C";
-        assert_eq!(safe_boundary(s, 2), 2);
-        assert_eq!(safe_boundary(s, 4), 4);
-    }
 
     // ---- find_break ----
 
@@ -299,7 +257,10 @@ mod tests {
         let pages = vec![page1];
         let chunks = chunk_pages(&PathBuf::from("short.pdf"), &pages, &options);
         assert_eq!(chunks.len(), 1);
-        assert_eq!(chunks[0].text, "Turn off the main breaker before servicing");
+        assert_eq!(
+            chunks[0].text,
+            "Turn off the main breaker before servicing."
+        );
         assert_eq!(chunks[0].page_number, 1);
         assert_eq!(chunks[0].chunk_index, 0);
     }
@@ -471,5 +432,78 @@ mod tests {
             .expect("a value of the wrong type should be refused");
 
         assert_eq!(err, RetrievedChunkError::MissingField(field));
+    }
+
+    // A ligature such as 'ﬂ' takes three bytes. The overlap is counted in bytes, so the start
+    // of the next chunk can fall inside it, and slicing there used to panic.
+    #[test]
+    fn chunk_pages_does_not_cut_inside_a_ligature_when_the_overlap_ends_in_it() {
+        let options = ChunkOptions {
+            chunk_size: 50,
+            overlap: 15,
+        };
+        // The first chunk ends at the period, 16 bytes in: 15 bytes back is inside the ligature.
+        let page = format!("\u{fb02}{}. {}", "x".repeat(13), "y".repeat(80));
+        let chunks = chunk_pages(&PathBuf::from("ligature.pdf"), &[page.as_str()], &options);
+        assert!(chunks.len() > 1);
+        assert!(page.ends_with(&chunks.last().unwrap().text));
+    }
+
+    #[test]
+    fn chunk_pages_never_cuts_inside_a_character_whatever_the_alignment() {
+        let options = ChunkOptions {
+            chunk_size: 50,
+            overlap: 15,
+        };
+        // 2, 3 and 4 bytes wide, moved through every position around the overlap
+        for character in ["\u{b0}", "\u{fb02}", "\u{1f600}"] {
+            for before in 0..16 {
+                for between in 8..24 {
+                    let page = format!(
+                        "{}{character}{}. {}",
+                        "x".repeat(before),
+                        "x".repeat(between),
+                        "y".repeat(90)
+                    );
+                    let chunks =
+                        chunk_pages(&PathBuf::from("multibyte.pdf"), &[page.as_str()], &options);
+                    assert!(
+                        page.ends_with(&chunks.last().unwrap().text),
+                        "{character:?} after {before} bytes, {between} bytes before the period"
+                    );
+                }
+            }
+        }
+    }
+
+    // Text after the last period of a page used to be cut off: the last window looked for a
+    // break although nothing follows it.
+    #[test]
+    fn chunk_pages_keeps_the_text_after_the_last_period_of_a_page() {
+        let options = ChunkOptions {
+            chunk_size: 50,
+            overlap: 15,
+        };
+        let page = "Turn off the main breaker. Wait";
+        let chunks = chunk_pages(&PathBuf::from("tail.pdf"), &[page], &options);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].text, page);
+    }
+
+    #[test]
+    fn chunk_pages_last_chunk_of_a_page_always_reaches_the_end_of_the_page() {
+        let options = ChunkOptions {
+            chunk_size: 60,
+            overlap: 20,
+        };
+        for steps in 1..40 {
+            let page = format!("{}then wait", "Open valve number 1. ".repeat(steps));
+            let chunks = chunk_pages(&PathBuf::from("end.pdf"), &[page.as_str()], &options);
+            assert!(
+                chunks.last().unwrap().text.ends_with("then wait"),
+                "{steps} steps: {:?}",
+                chunks.last().unwrap().text
+            );
+        }
     }
 }
