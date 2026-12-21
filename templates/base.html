@@ -4,6 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}Machinery manuals{% endblock %}</title>
+  <!-- htmx leaves 4xx and 5xx answers out of the page by default. The form problems (422) and
+       errors (500) are fragments meant to be shown, so swap those too. -->
+  <meta name="htmx-config" content='{"responseHandling":[{"code":"204","swap":false},{"code":"[2345]..","swap":true}]}'>
   <script src="/assets/htmx.min.js"></script>
   <style>
     :root { color-scheme: light dark; --accent: #1f6feb; --muted: #6e7781; }
@@ -15,6 +18,15 @@
     button { font: inherit; padding: 0.5rem 1rem; background: var(--accent); color: white; border: 0; border-radius: 4px; cursor: pointer; }
     #thinking { display: none; color: var(--muted); }
     #thinking.htmx-request { display: inline; }
+    #answer { margin-top: 1.5rem; }
+    .summary { font-weight: 600; }
+    .steps li { margin-bottom: 0.75rem; }
+    .citations, .heading { color: var(--muted); font-size: 0.9em; }
+    .warning { margin: 0.4rem 0; padding: 0.4rem 0.75rem; border-left: 4px solid #d29922; background: rgba(210, 153, 34, 0.15); font-weight: 600; }
+    .note, .problem { color: var(--muted); font-style: italic; }
+    .passages .text { white-space: pre-line; margin: 0.25rem 0 1rem; }
+    .error { padding: 0.5rem 1rem; border-left: 4px solid #cf222e; background: rgba(207, 34, 46, 0.12); }
+    h2 { font-size: 1.1rem; }
   </style>
 </head>
 <body>

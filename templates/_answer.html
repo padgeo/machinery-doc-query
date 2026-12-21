@@ -1,0 +1,56 @@
+{#- The answer area. Every text here comes from the model or a PDF: askama escapes it, and it
+    must never get |safe. -#}
+{% match view %}
+{% when AnswerView::Steps { summary, steps, sources } %}
+<div class="answer">
+  {% if !summary.is_empty() %}<p class="summary">{{ summary }}</p>{% endif %}
+  <ol class="steps">
+    {% for step in steps %}
+    <li>
+      <span class="instruction">{{ step.instruction }}</span> <span class="citations">{{ step.citations }}</span>
+      {% for warning in step.warnings %}
+      <div class="warning">{{ warning }}</div>
+      {% endfor %}
+    </li>
+    {% endfor %}
+  </ol>
+  {% if !sources.is_empty() %}
+  <h2>Sources</h2>
+  <ul class="sources">
+    {% for source in sources %}
+    <li>[{{ source.number }}] {{ source.file }}, page {{ source.page }}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</div>
+{% when AnswerView::Unable { reason } %}
+<p class="unable">Unable to answer: {{ reason }}</p>
+{% when AnswerView::Passages { passages, note } %}
+<div class="passages">
+  {% if let Some(note) = note %}<p class="note">{{ note }}</p>{% endif %}
+  {% if passages.is_empty() %}
+  <p>No matching passages found.</p>
+  {% else %}
+  <ol>
+    {% for passage in passages %}
+    <li>
+      <div class="heading">{{ passage.heading }}</div>
+      <div class="text">{{ passage.text }}</div>
+    </li>
+    {% endfor %}
+  </ol>
+  {% endif %}
+</div>
+{% when AnswerView::FormProblem { message } %}
+<p class="problem">{{ message }}</p>
+{% when AnswerView::Failed { message, causes } %}
+<div class="error">
+  <p><strong>Error:</strong> {{ message }}</p>
+  {% if !causes.is_empty() %}
+  <p>Caused by:</p>
+  <ol start="0">
+    {% for cause in causes %}<li>{{ cause }}</li>{% endfor %}
+  </ol>
+  {% endif %}
+</div>
+{% endmatch %}

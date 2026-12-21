@@ -2,6 +2,8 @@
 // helper that one of them does not use would otherwise warn as dead code.
 #![allow(dead_code)]
 
+pub mod azure;
+
 use std::{
     process::Command,
     sync::{OnceLock, mpsc},

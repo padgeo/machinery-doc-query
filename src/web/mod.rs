@@ -4,19 +4,25 @@
 //!
 //! The server holds one `App`, connected at startup, and shares it between requests.
 
+mod views;
+
 use std::{future::Future, io, net::SocketAddr, sync::Arc};
 
-use askama::Template;
-use askama_web::WebTemplate;
 use axum::{
-    Router,
-    http::header::{self, HeaderValue},
-    response::IntoResponse,
-    routing::get,
+    Form, Router,
+    extract::State,
+    http::{
+        HeaderMap, StatusCode,
+        header::{self, HeaderValue},
+    },
+    response::{IntoResponse, Response},
+    routing::{get, post},
 };
+use serde::Deserialize;
 use tokio::net::TcpListener;
 
 use crate::app::App;
+use views::{AnswerFragment, AnswerView, AskPage};
 
 /// htmx 2.0.11, the minified release file. It is served by the binary itself, so the page works
 /// offline and asks no third party for anything.
@@ -31,6 +37,7 @@ pub struct AppState {
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(ask_page))
+        .route("/ask", post(ask))
         .route("/health", get(health))
         .route("/assets/htmx.min.js", get(htmx))
         .with_state(state)
@@ -62,12 +69,97 @@ pub fn bind_warning(addr: &SocketAddr) -> Option<String> {
     }
 }
 
-#[derive(Template, WebTemplate)]
-#[template(path = "ask.html")]
-struct AskPage;
-
 async fn ask_page() -> AskPage {
-    AskPage
+    AskPage::empty()
+}
+
+/// How many passages are found when the form does not say: the default of `query --top-k`.
+pub const DEFAULT_TOP_K: u64 = 5;
+
+/// The ask form as it is sent. Every field may be missing: the checkbox is only sent when it
+/// is ticked, and `top_k` is an advanced field that the page does not show yet.
+#[derive(Debug, Default, Deserialize)]
+pub struct AskForm {
+    #[serde(default)]
+    pub question: String,
+    #[serde(default)]
+    pub retrieval_only: Option<String>,
+    #[serde(default)]
+    pub top_k: Option<String>,
+}
+
+/// A question that can be asked.
+#[derive(Debug, PartialEq)]
+pub struct AskRequest {
+    pub question: String,
+    pub retrieval_only: bool,
+    pub top_k: u64,
+}
+
+/// Checks the form the way `query` checks its arguments: a blank question, or a `top_k` that is
+/// not from 1 to 65535, is refused before anything is asked. The question is kept as it was
+/// typed. A blank `top_k` means `DEFAULT_TOP_K`.
+pub fn read_form(form: &AskForm) -> Result<AskRequest, String> {
+    if form.question.trim().is_empty() {
+        return Err("Type a question first.".to_owned());
+    }
+    let top_k = match form.top_k.as_deref().map(str::trim) {
+        None | Some("") => DEFAULT_TOP_K,
+        Some(given) => match given.parse::<u16>() {
+            Ok(top_k) if top_k > 0 => u64::from(top_k),
+            _ => {
+                return Err(format!(
+                    "The number of passages has to be a whole number from 1 to 65535, not \"{given}\"."
+                ));
+            }
+        },
+    };
+    Ok(AskRequest {
+        question: form.question.clone(),
+        retrieval_only: form.retrieval_only.is_some(),
+        top_k,
+    })
+}
+
+/// Answers the ask form. htmx sends `HX-Request` and gets only the answer, to put under the
+/// form; without JavaScript the browser gets the whole page with the answer in it. A form
+/// problem is a 422 and a failure a 500, both with a fragment that says what went wrong; the
+/// failure is logged too.
+async fn ask(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<AskForm>,
+) -> Response {
+    let (status, view) = match read_form(&form) {
+        Err(message) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            AnswerView::FormProblem { message },
+        ),
+        Ok(request) => match state
+            .app
+            .ask(&request.question, request.top_k, request.retrieval_only)
+            .await
+        {
+            Ok(asked) => (StatusCode::OK, AnswerView::from_asked(asked)),
+            Err(err) => {
+                tracing::error!("Could not answer {:?}: {err:#}", request.question);
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    AnswerView::from_error(&err),
+                )
+            }
+        },
+    };
+    if headers.contains_key("hx-request") {
+        (status, AnswerFragment { view }).into_response()
+    } else {
+        let page = AskPage {
+            question: form.question,
+            retrieval_only: form.retrieval_only.is_some(),
+            answer: Some(view),
+        };
+        (status, page).into_response()
+    }
 }
 
 async fn health() -> &'static str {
@@ -127,6 +219,22 @@ mod tests {
             .uri(uri)
             .body(Body::empty())
             .unwrap();
+        respond(request).await
+    }
+
+    // The ask form, sent the way a browser sends it, by htmx or without JavaScript.
+    async fn post_form(form: &str, htmx: bool) -> (StatusCode, Option<String>, String) {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/ask")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        if htmx {
+            request = request.header("HX-Request", "true");
+        }
+        respond(request.body(Body::from(form.to_owned())).unwrap()).await
+    }
+
+    async fn respond(request: Request<Body>) -> (StatusCode, Option<String>, String) {
         let response = router(state()).oneshot(request).await.unwrap();
         let status = response.status();
         let content_type = response
@@ -191,10 +299,131 @@ mod tests {
         );
     }
 
+    // ---- the ask form ----
+
+    fn form(question: &str, retrieval_only: Option<&str>, top_k: Option<&str>) -> AskForm {
+        AskForm {
+            question: question.to_owned(),
+            retrieval_only: retrieval_only.map(str::to_owned),
+            top_k: top_k.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn a_question_alone_finds_five_passages_and_asks_the_model() {
+        assert_eq!(
+            read_form(&form("  How do I drain it? ", None, None)),
+            Ok(AskRequest {
+                question: "  How do I drain it? ".to_owned(),
+                retrieval_only: false,
+                top_k: DEFAULT_TOP_K,
+            })
+        );
+    }
+
+    #[rstest]
+    #[case::blank(Some(""), 5)]
+    #[case::spaces(Some("  "), 5)]
+    #[case::smallest(Some("1"), 1)]
+    #[case::with_spaces(Some(" 8 "), 8)]
+    #[case::largest(Some("65535"), 65535)]
+    fn top_k_is_read_from_the_form(#[case] given: Option<&str>, #[case] expected: u64) {
+        let request = read_form(&form("q", None, given)).unwrap();
+        assert_eq!(request.top_k, expected);
+    }
+
+    #[rstest]
+    #[case::zero("0")]
+    #[case::too_large("65536")]
+    #[case::negative("-1")]
+    #[case::not_a_number("many")]
+    fn a_top_k_outside_1_to_65535_is_refused(#[case] given: &str) {
+        let problem = read_form(&form("q", None, Some(given))).unwrap_err();
+        assert!(problem.contains("from 1 to 65535"), "got: {problem}");
+        assert!(problem.contains(given), "got: {problem}");
+    }
+
+    #[test]
+    fn the_ticked_checkbox_asks_for_the_passages_only() {
+        let request = read_form(&form("q", Some("true"), None)).unwrap();
+        assert!(request.retrieval_only);
+    }
+
+    #[rstest]
+    #[case::empty("")]
+    #[case::spaces("   ")]
+    #[case::newlines("\n\t")]
+    fn a_blank_question_is_refused(#[case] question: &str) {
+        assert_eq!(
+            read_form(&form(question, None, None)),
+            Err("Type a question first.".to_owned())
+        );
+    }
+
+    // ---- POST /ask without Qdrant ----
+
+    // htmx gets only the fragment: the problem, with no page around it.
+    #[tokio::test]
+    async fn a_blank_question_gets_a_422_fragment_and_nothing_is_asked() {
+        let (status, content_type, body) = post_form("question=++", true).await;
+
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(content_type.as_deref(), Some("text/html; charset=utf-8"));
+        assert!(body.contains("Type a question first."), "got: {body}");
+        assert!(!body.contains("<form"), "a fragment, not the page: {body}");
+    }
+
+    // Without JavaScript the browser gets the whole page back, with the problem in it.
+    #[tokio::test]
+    async fn without_htmx_the_whole_page_comes_back() {
+        let (status, _, body) = post_form("question=&retrieval_only=true", false).await;
+
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(body.starts_with("<!DOCTYPE html>"), "got: {body}");
+        assert!(body.contains("<form"), "got: {body}");
+        assert!(body.contains("Type a question first."), "got: {body}");
+        assert!(
+            body.contains(" checked"),
+            "the checkbox stays ticked: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_question_field_is_a_blank_question() {
+        let (status, _, body) = post_form("", true).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(body.contains("Type a question first."), "got: {body}");
+    }
+
+    // The state's Qdrant is a port nobody listens on, so asking fails: a 500 with the error
+    // chain, escaped, instead of a crash or an empty answer.
+    #[tokio::test]
+    async fn a_failure_gets_a_500_fragment_with_the_error() {
+        let (status, _, body) = post_form("question=How+do+I+drain+it%3F", true).await;
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(body.contains(r#"class="error""#), "got: {body}");
+        assert!(body.contains("Error:"), "got: {body}");
+        assert!(!body.contains("<form"), "a fragment, not the page: {body}");
+    }
+
+    #[tokio::test]
+    async fn without_htmx_a_failure_keeps_the_question_in_the_page() {
+        let (status, _, body) = post_form("question=How+do+I+drain+it%3F", false).await;
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            body.contains(r#"value="How do I drain it?""#),
+            "got: {body}"
+        );
+        assert!(body.contains(r#"class="error""#), "got: {body}");
+    }
+
     #[rstest]
     #[case::unknown_page("GET", "/nothing-here", StatusCode::NOT_FOUND)]
     #[case::unknown_asset("GET", "/assets/htmx.js", StatusCode::NOT_FOUND)]
     #[case::wrong_method("POST", "/health", StatusCode::METHOD_NOT_ALLOWED)]
+    #[case::ask_is_a_post("GET", "/ask", StatusCode::METHOD_NOT_ALLOWED)]
     #[tokio::test]
     async fn other_requests_are_refused(
         #[case] method: &str,
