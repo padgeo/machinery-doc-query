@@ -97,11 +97,7 @@ async fn hash_state(collection: &str) -> Arc<AppState> {
     )
     .await
     .unwrap();
-    Arc::new(AppState {
-        app,
-        docs_dir: None,
-        ask_timeout: DEFAULT_ASK_TIMEOUT,
-    })
+    Arc::new(AppState::new(app, None, DEFAULT_ASK_TIMEOUT))
 }
 
 // The hash provider with the PDFs served from `docs_dir`.
@@ -112,11 +108,11 @@ async fn hash_state_with_docs(collection: &str, docs_dir: &std::path::Path) -> A
     )
     .await
     .unwrap();
-    Arc::new(AppState {
+    Arc::new(AppState::new(
         app,
-        docs_dir: Some(open_docs_dir(docs_dir).unwrap()),
-        ask_timeout: DEFAULT_ASK_TIMEOUT,
-    })
+        Some(open_docs_dir(docs_dir).unwrap()),
+        DEFAULT_ASK_TIMEOUT,
+    ))
 }
 
 async fn azure_state(collection: &str, azure: &MockServer) -> Arc<AppState> {
@@ -124,11 +120,7 @@ async fn azure_state(collection: &str, azure: &MockServer) -> Arc<AppState> {
     let app = App::connect(args, AzureUse::EmbeddingsAndChat)
         .await
         .unwrap();
-    Arc::new(AppState {
-        app,
-        docs_dir: None,
-        ask_timeout: DEFAULT_ASK_TIMEOUT,
-    })
+    Arc::new(AppState::new(app, None, DEFAULT_ASK_TIMEOUT))
 }
 
 // The status button, pressed with htmx: the status and the report.
@@ -425,11 +417,7 @@ async fn a_slow_model_is_stopped_at_the_time_limit() {
     let app = App::connect(args, AzureUse::EmbeddingsAndChat)
         .await
         .unwrap();
-    let state = Arc::new(AppState {
-        app,
-        docs_dir: None,
-        ask_timeout: Duration::from_secs(1),
-    });
+    let state = Arc::new(AppState::new(app, None, Duration::from_secs(1)));
 
     let started = Instant::now();
     let (status, html) = ask(state, &[("question", TEXTS[0])]).await;
@@ -443,4 +431,251 @@ async fn a_slow_model_is_stopped_at_the_time_limit() {
     assert!(html.contains("The answer took too long."), "got: {html}");
     assert!(html.contains("stopped after 1 seconds"), "got: {html}");
     assert!(!html.contains("Too late."), "got: {html}");
+}
+
+// ---- adding manuals from the page ----
+
+const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/pdfs");
+const BOUNDARY: &str = "e2e-boundary-Qm9vb3Rz";
+
+fn fixture(name: &str) -> Vec<u8> {
+    std::fs::read(format!("{FIXTURES}/{name}")).unwrap()
+}
+
+// The upload form as a browser sends it: (file name, bytes) per file, in the field "files".
+async fn upload(
+    state: Arc<AppState>,
+    files: &[(&str, Vec<u8>)],
+    htmx: bool,
+) -> (StatusCode, String) {
+    let mut body = Vec::new();
+    for (name, bytes) in files {
+        body.extend_from_slice(
+            format!(
+                "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"files\"; \
+                 filename=\"{name}\"\r\nContent-Type: application/pdf\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
+    let mut request = Request::builder().method("POST").uri("/upload").header(
+        header::CONTENT_TYPE,
+        format!("multipart/form-data; boundary={BOUNDARY}"),
+    );
+    if htmx {
+        request = request.header("HX-Request", "true");
+    }
+    let response = router(state)
+        .oneshot(request.body(Body::from(body)).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+fn files_in(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+async fn points_in(collection: &str) -> u64 {
+    common::client()
+        .count(qdrant_client::qdrant::CountPointsBuilder::new(collection).exact(true))
+        .await
+        .unwrap()
+        .result
+        .unwrap()
+        .count
+}
+
+#[tokio::test]
+async fn an_uploaded_manual_is_kept_and_can_be_asked_about_at_once() {
+    let collection = "web_e2e_upload_added";
+    let docs = tempfile::tempdir().unwrap();
+    let state = hash_state_with_docs(collection, docs.path()).await;
+
+    let (status, html) = upload(
+        state.clone(),
+        &[("boiler_x200_manual.pdf", fixture("boiler_x200_manual.pdf"))],
+        true,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert!(html.contains("Added 1 manual."), "{html}");
+    assert!(html.contains("<li>boiler_x200_manual.pdf</li>"), "{html}");
+    assert!(!html.contains("<html"), "htmx gets the result only: {html}");
+    assert_eq!(files_in(docs.path()), ["boiler_x200_manual.pdf"]);
+    assert_eq!(
+        std::fs::read(docs.path().join("boiler_x200_manual.pdf")).unwrap(),
+        fixture("boiler_x200_manual.pdf")
+    );
+
+    let (_, answer) = ask(
+        state,
+        &[
+            (
+                "question",
+                "Do not use abrasive cleaners on the sensor housing.",
+            ),
+            ("retrieval_only", "true"),
+        ],
+    )
+    .await;
+    assert!(
+        answer.contains(r#"href="/docs/boiler_x200_manual.pdf#page=2""#),
+        "{answer}"
+    );
+}
+
+#[tokio::test]
+async fn several_manuals_go_in_one_upload_and_a_scan_is_not_kept() {
+    let collection = "web_e2e_upload_several";
+    let docs = tempfile::tempdir().unwrap();
+    let state = hash_state_with_docs(collection, docs.path()).await;
+
+    let (status, html) = upload(
+        state,
+        &[
+            ("boiler_x200_manual.pdf", fixture("boiler_x200_manual.pdf")),
+            ("pump_y50_manual.pdf", fixture("pump_y50_manual.pdf")),
+            ("scan.pdf", fixture("no_text_layer.pdf")),
+        ],
+        true,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert!(html.contains("Added 2 manuals."), "{html}");
+    let warning = &html[html.find("No text found").expect("the scan is named")..];
+    assert!(warning.contains("<li>scan.pdf</li>"), "{html}");
+    assert_eq!(
+        files_in(docs.path()),
+        ["boiler_x200_manual.pdf", "pump_y50_manual.pdf"]
+    );
+}
+
+#[tokio::test]
+async fn a_name_with_folders_is_saved_in_the_docs_folder_itself() {
+    let collection = "web_e2e_upload_climbing";
+    let outer = tempfile::tempdir().unwrap();
+    let docs = outer.path().join("docs");
+    std::fs::create_dir(&docs).unwrap();
+    let state = hash_state_with_docs(collection, &docs).await;
+
+    let (status, html) = upload(
+        state,
+        &[("../../pump.pdf", fixture("pump_y50_manual.pdf"))],
+        true,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert_eq!(files_in(&docs), ["pump.pdf"]);
+    assert_eq!(files_in(outer.path()), ["docs"]);
+}
+
+#[tokio::test]
+async fn uploading_a_manual_again_replaces_it_instead_of_adding_it_twice() {
+    let collection = "web_e2e_upload_again";
+    let docs = tempfile::tempdir().unwrap();
+    let state = hash_state_with_docs(collection, docs.path()).await;
+    let boiler = || vec![("boiler_x200_manual.pdf", fixture("boiler_x200_manual.pdf"))];
+
+    upload(state.clone(), &boiler(), true).await;
+    let first = points_in(collection).await;
+    let (status, _) = upload(state, &boiler(), true).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(first > 0);
+    assert_eq!(points_in(collection).await, first);
+}
+
+#[tokio::test]
+async fn without_htmx_the_upload_answers_with_the_whole_page() {
+    let collection = "web_e2e_upload_page";
+    let docs = tempfile::tempdir().unwrap();
+    let state = hash_state_with_docs(collection, docs.path()).await;
+
+    let (status, html) = upload(
+        state,
+        &[("pump_y50_manual.pdf", fixture("pump_y50_manual.pdf"))],
+        false,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("<html"), "{html}");
+    assert!(html.contains(r#"type="file""#), "{html}");
+    assert!(html.contains("Added 1 manual."), "{html}");
+}
+
+#[tokio::test]
+async fn when_azure_refuses_the_embeddings_nothing_is_kept() {
+    let collection = "web_e2e_upload_refused";
+    let docs = tempfile::tempdir().unwrap();
+    let azure = MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(azure_rejects(
+            401,
+            "401",
+            "Access denied due to invalid subscription key or wrong API endpoint.",
+        ))
+        .mount(&azure)
+        .await;
+    let app = App::connect(
+        args(collection, ProviderKind::Azure, Some(&azure)),
+        AzureUse::Embeddings,
+    )
+    .await
+    .unwrap();
+    let state = Arc::new(AppState::new(
+        app,
+        Some(open_docs_dir(docs.path()).unwrap()),
+        DEFAULT_ASK_TIMEOUT,
+    ));
+
+    let (status, html) = upload(
+        state,
+        &[("pump_y50_manual.pdf", fixture("pump_y50_manual.pdf"))],
+        true,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{html}");
+    assert!(html.contains("Embed failed"), "{html}");
+    assert!(html.contains("Access denied"), "{html}");
+    assert!(html.contains("Nothing was added."), "{html}");
+    assert!(files_in(docs.path()).is_empty());
+}
+
+#[tokio::test]
+async fn a_later_upload_adds_to_the_manuals_already_there() {
+    let collection = "web_e2e_upload_later";
+    let docs = tempfile::tempdir().unwrap();
+    let state = hash_state_with_docs(collection, docs.path()).await;
+    stored(collection).await;
+
+    let (status, _) = upload(
+        state.clone(),
+        &[("pump_y50_manual.pdf", fixture("pump_y50_manual.pdf"))],
+        true,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    let (_, passages) = ask(state, &[("question", TEXTS[0]), ("retrieval_only", "true")]).await;
+    assert!(
+        passages.contains(TEXTS[0]),
+        "the earlier manual was removed: {passages}"
+    );
+    assert!(passages.contains("pump_y50_manual.pdf"), "{passages}");
 }

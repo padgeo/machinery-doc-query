@@ -5,6 +5,7 @@
 //! The server holds one `App`, connected at startup, and shares it between requests.
 
 mod docs;
+mod upload;
 mod views;
 
 use std::{future::Future, io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
@@ -40,6 +41,19 @@ pub struct AppState {
     pub docs_dir: Option<PathBuf>,
     /// How long a question may take before the page gives up on it: `--web-timeout-secs`.
     pub ask_timeout: Duration,
+    /// Held while an upload is being ingested, so that only one runs at a time.
+    upload_lock: tokio::sync::Mutex<()>,
+}
+
+impl AppState {
+    pub fn new(app: App, docs_dir: Option<PathBuf>, ask_timeout: Duration) -> AppState {
+        AppState {
+            app,
+            docs_dir,
+            ask_timeout,
+            upload_lock: tokio::sync::Mutex::new(()),
+        }
+    }
 }
 
 /// How long a question may take by default. The CLI can wait out every retry of every request
@@ -53,6 +67,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/ask", post(ask))
         .route("/status", get(status_page))
         .route("/status/check", post(status_check))
+        .route(
+            "/upload",
+            get(upload::page)
+                .post(upload::upload)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    upload::MAX_UPLOAD_BYTES,
+                )),
+        )
         .route("/health", get(health))
         .route("/assets/htmx.min.js", get(htmx));
     if let Some(dir) = &state.docs_dir {
@@ -251,11 +273,7 @@ mod tests {
     fn state() -> Arc<AppState> {
         let app = App::new(connection_args(), AzureUse::Nothing)
             .expect("the hash provider needs no setting");
-        Arc::new(AppState {
-            app,
-            docs_dir: None,
-            ask_timeout: DEFAULT_ASK_TIMEOUT,
-        })
+        Arc::new(AppState::new(app, None, DEFAULT_ASK_TIMEOUT))
     }
 
     fn connection_args() -> ConnectionArgs {
@@ -497,11 +515,7 @@ mod tests {
             AzureUse::Nothing,
         )
         .unwrap();
-        let state = Arc::new(AppState {
-            app,
-            docs_dir: None,
-            ask_timeout: Duration::from_millis(300),
-        });
+        let state = Arc::new(AppState::new(app, None, Duration::from_millis(300)));
         let request = Request::builder()
             .method("POST")
             .uri("/ask")
@@ -601,11 +615,11 @@ mod tests {
     async fn with_a_docs_folder_its_pdfs_are_served() {
         let folder = tempfile::TempDir::new().unwrap();
         std::fs::write(folder.path().join("boiler.pdf"), "%PDF-boiler").unwrap();
-        let state = Arc::new(AppState {
-            app: Arc::into_inner(state()).unwrap().app,
-            docs_dir: Some(open_docs_dir(folder.path()).unwrap()),
-            ask_timeout: DEFAULT_ASK_TIMEOUT,
-        });
+        let state = Arc::new(AppState::new(
+            Arc::into_inner(state()).unwrap().app,
+            Some(open_docs_dir(folder.path()).unwrap()),
+            DEFAULT_ASK_TIMEOUT,
+        ));
         let request = Request::builder()
             .uri("/docs/boiler.pdf")
             .body(Body::empty())
@@ -687,5 +701,180 @@ mod tests {
         let mut answer = String::new();
         socket.read_to_string(&mut answer).await.unwrap();
         answer
+    }
+
+    // ---- uploads that are refused before anything is saved ----
+
+    const BOUNDARY: &str = "test-boundary-7MA4YWxk";
+
+    // A multipart form like a browser sends: one part per (file name, bytes) in field "files".
+    fn multipart(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (name, bytes) in files {
+            body.extend_from_slice(
+                format!(
+                    "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"files\"; \
+                     filename=\"{name}\"\r\nContent-Type: application/pdf\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(bytes);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
+        body
+    }
+
+    async fn upload_to(state: Arc<AppState>, body: Vec<u8>) -> (StatusCode, String) {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/upload")
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={BOUNDARY}"),
+            )
+            .header("HX-Request", "true")
+            .body(Body::from(body))
+            .unwrap();
+        let response = router(state).oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    fn state_with_docs(docs_dir: &std::path::Path) -> Arc<AppState> {
+        let app = Arc::into_inner(state()).unwrap().app;
+        Arc::new(AppState::new(
+            app,
+            Some(open_docs_dir(docs_dir).unwrap()),
+            DEFAULT_ASK_TIMEOUT,
+        ))
+    }
+
+    fn files_in(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    const A_PDF: &[u8] = b"%PDF-1.4\n%%EOF\n";
+
+    #[tokio::test]
+    async fn without_a_docs_folder_the_upload_page_says_how_to_turn_it_on() {
+        let (status, _, body) = send("GET", "/upload").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("--docs-dir"), "{body}");
+        assert!(!body.contains(r#"type="file""#), "{body}");
+    }
+
+    #[tokio::test]
+    async fn with_a_docs_folder_the_upload_page_has_the_file_picker() {
+        let folder = tempfile::tempdir().unwrap();
+        let request = Request::builder()
+            .uri("/upload")
+            .body(Body::empty())
+            .unwrap();
+        let response = router(state_with_docs(folder.path()))
+            .oneshot(request)
+            .await
+            .unwrap();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(body.contains(r#"type="file" name="files""#), "{body}");
+        assert!(body.contains(r#"enctype="multipart/form-data""#), "{body}");
+    }
+
+    #[tokio::test]
+    async fn every_page_links_to_the_upload_page() {
+        let (_, _, body) = send("GET", "/").await;
+        assert!(body.contains(r#"<a href="/upload">"#), "{body}");
+    }
+
+    #[tokio::test]
+    async fn an_upload_without_a_docs_folder_is_refused() {
+        let (status, body) = upload_to(state(), multipart(&[("a.pdf", A_PDF)])).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(body.contains("--docs-dir"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_second_upload_while_one_runs_is_refused() {
+        let folder = tempfile::tempdir().unwrap();
+        let state = state_with_docs(folder.path());
+        let _running = state.upload_lock.lock().await;
+        let (status, body) = upload_to(state.clone(), multipart(&[("a.pdf", A_PDF)])).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(body.contains("Another upload"), "{body}");
+        assert!(files_in(folder.path()).is_empty());
+    }
+
+    #[rstest]
+    #[case::not_a_pdf_name(&[("a.pdf", A_PDF), ("notes.txt", b"hello".as_slice())], "is not a PDF")]
+    #[case::not_pdf_bytes(&[("a.pdf", A_PDF), ("fake.pdf", b"<html>".as_slice())], "not a PDF file")]
+    #[case::hidden_name(&[(".env.pdf", A_PDF)], "not a name")]
+    #[case::no_file_chosen(&[("", b"".as_slice())], "Choose one or more")]
+    #[tokio::test]
+    async fn a_wrong_file_refuses_the_whole_upload(
+        #[case] files: &[(&str, &[u8])],
+        #[case] says: &str,
+    ) {
+        let folder = tempfile::tempdir().unwrap();
+        let (status, body) = upload_to(state_with_docs(folder.path()), multipart(files)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(body.contains(says), "{body}");
+        assert!(files_in(folder.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refused_name_is_shown_as_text() {
+        let folder = tempfile::tempdir().unwrap();
+        let body = multipart(&[("<script>alert(1)<script>.txt", b"x")]);
+        let (_, body) = upload_to(state_with_docs(folder.path()), body).await;
+        assert!(!body.contains("<script>"), "{body}");
+        assert!(body.contains("&#60;script&#62;alert(1)"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn an_upload_over_the_limit_is_refused() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut big = A_PDF.to_vec();
+        big.resize(upload::MAX_UPLOAD_BYTES + 1, b' ');
+        let (status, body) = upload_to(
+            state_with_docs(folder.path()),
+            multipart(&[("big.pdf", &big)]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(body.contains("too large"), "{body}");
+        assert!(files_in(folder.path()).is_empty());
+    }
+
+    // Real manuals are often larger than the 2 MB axum allows by default. The second file is
+    // refused by its name, so the first one must have been read in full to get that far.
+    #[tokio::test]
+    async fn an_upload_may_be_larger_than_an_ordinary_form() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut manual = A_PDF.to_vec();
+        manual.resize(5 * 1024 * 1024, b' ');
+        let body = multipart(&[("manual.pdf", &manual), ("notes.txt", b"x".as_slice())]);
+        let (status, body) = upload_to(state_with_docs(folder.path()), body).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(body.contains("notes.txt&#34; is not a PDF"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_larger_body_is_only_allowed_for_uploads() {
+        let question = "a".repeat(3 * 1024 * 1024);
+        let request = Request::builder()
+            .method("POST")
+            .uri("/ask")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!("question={question}")))
+            .unwrap();
+        let response = router(state()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 }

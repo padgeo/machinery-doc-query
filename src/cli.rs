@@ -345,11 +345,7 @@ async fn process_serve(
     if let Some(dir) = &docs_dir {
         println!("Serving the PDFs in {}", dir.display());
     }
-    let state = AppState {
-        app,
-        docs_dir,
-        ask_timeout,
-    };
+    let state = AppState::new(app, docs_dir, ask_timeout);
     web::serve(listener, Arc::new(state), ctrl_c())
         .await
         .context("The web server stopped")?;

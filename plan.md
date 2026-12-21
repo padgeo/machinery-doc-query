@@ -53,10 +53,11 @@ src/
   render.rs                   — ranked chunks and Answer → CLI text (pure functions, no AI/network knowledge)
   doctor.rs                    — connectivity-check command
   web/
-    mod.rs                     — router (/, /ask, /status, /status/check, /health, /assets, /docs), AppState, serve(), the ask time limit, request logs
+    mod.rs                     — router (/, /ask, /upload, /status, /status/check, /health, /assets, /docs), AppState, serve(), the ask time limit, request logs
+    upload.rs                  — Add manuals: multipart upload into --docs-dir, saved_name (bare .pdf names), App::ingest, one upload at a time
     views.rs                   — what the pages show (AnswerView, ReportView) and the askama template structs
     docs.rs                    — --docs-dir: doc_href (per-segment percent-encoding), PDF-only ServeDir
-templates/                      — askama: base.html, ask.html, _answer.html, status.html, _report.html
+templates/                      — askama: base.html, ask.html, _answer.html, status.html, _report.html, upload.html, _upload.html
 assets/htmx.min.js              — htmx 2.0.11, baked into the binary
 tests/
   fixtures/pdfs/                — checked-in tiny generated PDFs
@@ -232,7 +233,7 @@ Each milestone compiles and has passing tests — no big-bang integration at the
 8. **M7 — Polish**: `doctor.rs`; harden the E2E suite (re-ingestion idempotency, multi-doc citation disambiguation, partial-failure ingest, config-error paths, `--help` smoke); error-message pass; README with setup instructions (Docker, Azure env vars, example commands).
    *Verify: full test suite green locally and in CI.*
 
-9. **M8 — Web interface** (after the PRD, 2026-12-21): `serve` in the same crate (`src/web/`), server-rendered with axum 0.8, askama templates and a baked-in htmx 2. Built in five steps: G0 moved what the commands do into `app.rs` with no change in behaviour, so the CLI and the server share it; G1 the `serve` skeleton; G2 asking (`POST /ask`, htmx fragment or full page, everything escaped); G3 `--docs-dir` and links that open the cited page; G4 the status page; G5 the ask time limit, request logs and the README section. Version 1 only reads: ingesting from the browser is later (it needs progress reporting from `ingest::run`).
+9. **M8 — Web interface** (after the PRD, 2026-12-21): `serve` in the same crate (`src/web/`), server-rendered with axum 0.8, askama templates and a baked-in htmx 2. Built in five steps: G0 moved what the commands do into `app.rs` with no change in behaviour, so the CLI and the server share it; G1 the `serve` skeleton; G2 asking (`POST /ask`, htmx fragment or full page, everything escaped); G3 `--docs-dir` and links that open the cited page; G4 the status page; G5 the ask time limit, request logs and the README section. Then **Add manuals** (`feat/web-upload`): `GET/POST /upload` saves PDFs into `--docs-dir` and ingests them with `App::ingest` (no recreate), waiting for the result rather than showing live progress, which would need progress reporting from `ingest::run`.
    *Tests: views and routes without Docker (`Router::oneshot`), the escaping of model and PDF text, path traversal under `/docs`, web routes against Qdrant and a mock Azure, and the real binary over HTTP.*
 
 Explicitly deferred past M7 (don't build unless raised later): colored terminal output, progress bars, payload filtering by source document, streaming chat responses, automatic embedding-dimension detection. Ingest streaming and remote document sources are deferred too, but they are planned rather than optional: see the roadmap below.

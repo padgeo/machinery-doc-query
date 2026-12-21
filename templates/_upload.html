@@ -1,0 +1,41 @@
+{#- What an upload ended with. File names and errors come from the user and the PDFs: askama
+    escapes them, and they must never get |safe. -#}
+{% match result %}
+{% when UploadView::Done { added, no_text, failed } %}
+<div class="upload-done">
+  {% if !added.is_empty() %}
+  <p class="summary">Added {{ added.len() }} {% if added.len() == 1 %}manual{% else %}manuals{% endif %}. <a href="/">Ask about {% if added.len() == 1 %}it{% else %}them{% endif %}</a>.</p>
+  <ul class="added">
+    {% for name in added %}<li>{{ name }}</li>{% endfor %}
+  </ul>
+  {% endif %}
+  {% if !no_text.is_empty() %}
+  <div class="warning">
+    No text found, so not added (a scan or an image-only PDF? Text recognition is not supported):
+    <ul>{% for name in no_text %}<li>{{ name }}</li>{% endfor %}</ul>
+  </div>
+  {% endif %}
+  {% if !failed.is_empty() %}
+  <div class="error">
+    Could not be read, so not added:
+    <ul>{% for (name, why) in failed %}<li>{{ name }}: {{ why }}</li>{% endfor %}</ul>
+  </div>
+  {% endif %}
+  {% if added.is_empty() && no_text.is_empty() && failed.is_empty() %}
+  <p class="problem">No PDF was found in the upload.</p>
+  {% endif %}
+</div>
+{% when UploadView::Refused { message } %}
+<p class="problem">{{ message }}</p>
+{% when UploadView::Failed { message, causes } %}
+<div class="error">
+  <p><strong>Error:</strong> {{ message }}</p>
+  {% if !causes.is_empty() %}
+  <p>Caused by:</p>
+  <ol start="0">
+    {% for cause in causes %}<li>{{ cause }}</li>{% endfor %}
+  </ol>
+  {% endif %}
+  <p>Nothing was added.</p>
+</div>
+{% endmatch %}

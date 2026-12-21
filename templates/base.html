@@ -30,6 +30,8 @@
     nav { margin-bottom: 1.5rem; display: flex; gap: 1rem; }
     nav a { color: var(--accent); text-decoration: none; font-weight: 600; }
     #report { margin-top: 1.5rem; }
+    #upload-result { margin-top: 1.5rem; }
+    input[type=file] { flex: 1 1 20rem; font: inherit; }
     .report { border-collapse: collapse; width: 100%; }
     .report th, .report td { text-align: left; vertical-align: top; padding: 0.5rem 0.75rem 0.5rem 0; border-bottom: 1px solid rgba(110, 119, 129, 0.3); }
     .badge { display: inline-block; min-width: 4.5rem; text-align: center; padding: 0.1rem 0.5rem; border-radius: 1rem; font-size: 0.85em; font-weight: 600; color: white; }
@@ -42,7 +44,7 @@
   </style>
 </head>
 <body>
-  <nav><a href="/">Ask</a> <a href="/status">Status</a></nav>
+  <nav><a href="/">Ask</a> <a href="/upload">Add manuals</a> <a href="/status">Status</a></nav>
   {% block content %}{% endblock %}
 </body>
 </html>

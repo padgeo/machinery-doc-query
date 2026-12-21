@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+
+{% block title %}Add manuals · Machinery manuals{% endblock %}
+
+{% block content %}
+<h1>Add manuals</h1>
+{% if enabled %}
+<p class="lead">Choose PDF manuals to add. They are read, stored for searching and kept with the other manuals, so their pages open from the answers. A file with the name of one already there replaces it.</p>
+
+<form method="post" action="/upload" enctype="multipart/form-data" hx-post="/upload" hx-encoding="multipart/form-data" hx-target="#upload-result" hx-indicator="#thinking">
+  <input type="file" name="files" accept=".pdf,application/pdf" multiple required>
+  <button type="submit">Upload and add</button>
+  <span id="thinking">Adding… this can take a minute.</span>
+</form>
+{% else %}
+<p class="lead">Adding manuals needs a folder to keep them in. Start the server with <code>--docs-dir &lt;folder&gt;</code>, the folder you ingest from, and the upload button appears here.</p>
+{% endif %}
+
+<div id="upload-result">
+{%- if let Some(result) = result %}
+{% include "_upload.html" %}
+{%- endif %}
+</div>
+{% endblock %}

@@ -5,6 +5,8 @@
 //! in its state and shares it between requests, which is why it has to be `Send + Sync` and why
 //! the future of `ask` has to be `Send`. The tests at the end check both at compile time.
 
+use std::path::Path;
+
 use anyhow::{Context, Result};
 
 use crate::{
@@ -16,10 +18,11 @@ use crate::{
         retry::RetryPolicy,
     },
     answer::Answer,
-    chunk::RetrievedChunk,
+    chunk::{ChunkOptions, RetrievedChunk},
     cli::{ConnectionArgs, ProviderKind},
     config::{AppConfig, AzureUse, problems},
     doctor::{self, Check, Report},
+    ingest::{self, IngestSummary},
     query::{answer_from_chunks, run},
     vector_store::qdrant::QdrantStore,
 };
@@ -103,6 +106,22 @@ impl App {
     /// Runs every `doctor` check with the settings this `App` was made with: see `doctor`.
     pub async fn doctor(&self) -> Report {
         doctor(self.args.clone()).await
+    }
+
+    /// Ingests the PDFs in `dir` into this App's collection, the way `ingest --input-dir dir`
+    /// does with its defaults (chunk size, overlap and batch size), adding to the collection
+    /// instead of rebuilding it. The files are stored by their path inside `dir`.
+    pub async fn ingest(&self, dir: &Path) -> Result<IngestSummary> {
+        ingest::run(
+            dir,
+            &self.store,
+            &self.config.qdrant_collection,
+            &self.embedder,
+            usize::from(DEFAULT_BATCH_SIZE),
+            &ChunkOptions::default(),
+            false,
+        )
+        .await
     }
 
     /// Finds the `top_k` passages closest to `question` and asks the model for an answer, unless
@@ -881,6 +900,7 @@ mod tests {
         fn sendable<T: Send>(_: &T) {}
         sendable(&app.ask("question", 5, false));
         sendable(&app.doctor());
+        sendable(&app.ingest(std::path::Path::new("pdfs")));
         sendable(&doctor(args(ProviderKind::Hash, "http://localhost:6334")));
         sendable(&App::connect(
             args(ProviderKind::Hash, "http://localhost:6334"),
