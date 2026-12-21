@@ -58,6 +58,19 @@ machinery-doc-query serve --docs-dir ./manuals
 
 Then open <http://127.0.0.1:3000>. The answer shows the steps with each warning in a box under its step, and the sources. With `--docs-dir` (the folder you ingested), every source is a link that opens the PDF at the cited page in a new tab. Tick **Passages only** to see what was retrieved instead of an answer. The **Status** page runs the `doctor` checks when you press **Run checks**; it never runs them on its own, because they send real requests to Azure. Stop the server with Ctrl-C.
 
+![The ask page with an answer: two steps, the warning of each step in a box under it, and the cited pages as links](docs/images/web-answer.png)
+
+*An example answer about the two test manuals in `tests/fixtures/pdfs`. A local stand-in for Azure wrote it, as in the tests, so you can see the layout; your answers come from your own chat deployment.*
+
+<details>
+<summary>The passages only, and the status page</summary>
+
+![The ask page with Passages only ticked: the three passages found, best first, each with its file, page and score as a link](docs/images/web-passages.png)
+
+![The status page after Run checks: Settings, Qdrant, Embeddings and Chat all OK, then "All checks passed."](docs/images/web-status.png)
+
+</details>
+
 | Option | What it does |
 |---|---|
 | `--bind ADDR:PORT` | Where to listen (default `127.0.0.1:3000`, this machine only). `127.0.0.1:0` picks a free port; the line `Listening on http://...` says which. |
