@@ -64,9 +64,23 @@ impl App {
     /// The chat model is built even when it is never asked (the hash provider, or
     /// `retrieval_only`): building it sends nothing.
     pub async fn connect(args: ConnectionArgs, azure: AzureUse) -> Result<App> {
+        let app = App::new(args, azure)?;
+        let url = app.config.qdrant_url.as_str();
+        app.store
+            .health_check()
+            .await
+            .with_context(|| format!("Cannot reach Qdrant at {url}. Is Docker running?"))?;
+        Ok(app)
+    }
+
+    /// Like `connect`, but contacts nothing: the Qdrant client only connects when it is first
+    /// used. For tests that need an `App` but never ask it anything, such as the web routes
+    /// that do not touch Qdrant.
+    pub fn new(args: ConnectionArgs, azure: AzureUse) -> Result<App> {
         let provider_kind = args.provider_kind.clone();
         let config = AppConfig::new(args, azure)?;
-        let store = connect_to_qdrant(&config).await?;
+        let store =
+            QdrantStore::connect(config.qdrant_url.as_str(), config.qdrant_api_key.as_deref())?;
         let embedder = build_provider(&provider_kind, &config, DEFAULT_BATCH_SIZE);
         let chat = build_chat_provider(&config);
         Ok(App {
@@ -748,6 +762,25 @@ mod tests {
             "got: {chain}"
         );
         assert!(chain.contains("Is Docker running?"), "got: {chain}");
+    }
+
+    // `new` contacts nothing, so it works with Qdrant down, but it still checks the settings.
+    #[test]
+    fn new_contacts_nothing_but_checks_the_settings() {
+        let app = App::new(args(ProviderKind::Hash, &no_qdrant()), AzureUse::Nothing)
+            .expect("nothing is contacted");
+        assert!(matches!(app.provider_kind(), ProviderKind::Hash));
+
+        let err = App::new(
+            args(ProviderKind::Azure, &no_qdrant()),
+            AzureUse::EmbeddingsAndChat,
+        )
+        .err()
+        .expect("no chat deployment");
+        assert!(
+            format!("{err:#}").contains("AZURE_OPENAI_CHAT_DEPLOYMENT"),
+            "got: {err:#}"
+        );
     }
 
     // ---- doctor (moved from cli.rs) ----

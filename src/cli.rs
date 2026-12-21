@@ -5,10 +5,11 @@ use crate::{
     config::{AppConfig, AzureUse},
     ingest,
     render::{render_answer, render_chunks},
+    web::{self, AppState},
 };
 use anyhow::{Context, Error, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum, value_parser};
-use std::{fmt::Display, path::PathBuf};
+use std::{fmt::Display, net::SocketAddr, path::PathBuf, sync::Arc};
 
 #[derive(ValueEnum, Clone, Debug)]
 pub enum ProviderKind {
@@ -80,6 +81,16 @@ enum Commands {
     },
     /// Check the settings, Qdrant and Azure OpenAI, and say what to fix. The keys are hidden.
     Doctor {
+        #[command(flatten)]
+        connection: ConnectionArgs,
+    },
+    /// Start the web interface: a page in the browser to ask questions. It uses the same
+    /// settings as `query`. Stop it with Ctrl-C.
+    Serve {
+        /// Address and port to listen on. The default keeps it on this machine; another
+        /// address lets other machines in, and there is no login.
+        #[arg(long, default_value = "127.0.0.1:3000")]
+        bind: SocketAddr,
         #[command(flatten)]
         connection: ConnectionArgs,
     },
@@ -192,6 +203,7 @@ pub async fn open_cli() -> Result<()> {
             retrieval_only,
         } => process_query(question, top_k, connection, retrieval_only).await,
         Commands::Doctor { connection } => process_doctor(connection).await,
+        Commands::Serve { bind, connection } => process_serve(bind, connection).await,
     }
 }
 
@@ -285,6 +297,33 @@ async fn process_doctor(connection: ConnectionArgs) -> Result<()> {
         bail!("{}", report.summary());
     }
     Ok(())
+}
+
+/// Connects first, so a wrong setting or a stopped Qdrant fails the way `query` does, before
+/// anything listens. Then it prints the address it really got (with `--bind 127.0.0.1:0` the
+/// system picks the port) and answers until Ctrl-C.
+async fn process_serve(bind: SocketAddr, connection: ConnectionArgs) -> Result<()> {
+    let azure = AzureUse::for_query(&connection.provider_kind, false);
+    let app = App::connect(connection, azure).await?;
+    if let Some(warning) = web::bind_warning(&bind) {
+        eprintln!("{warning}");
+    }
+    let listener = tokio::net::TcpListener::bind(bind)
+        .await
+        .with_context(|| format!("Cannot listen on {bind}"))?;
+    let addr = listener.local_addr()?;
+    println!("Listening on http://{addr}");
+    web::serve(listener, Arc::new(AppState { app }), ctrl_c())
+        .await
+        .context("The web server stopped")?;
+    Ok(())
+}
+
+// Completes on Ctrl-C. If the handler cannot be installed, the server runs until it is killed.
+async fn ctrl_c() {
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
 #[cfg(test)]
@@ -455,6 +494,39 @@ mod tests {
         assert!(matches!(cli.command, Commands::Doctor { .. }));
     }
 
+    // ---- serve ----
+
+    #[test]
+    fn serve_listens_on_this_machine_only_by_default() {
+        let cli = parse(&["serve"]).unwrap();
+        let Commands::Serve { bind, .. } = cli.command else {
+            panic!("expected serve, got {:?}", cli.command);
+        };
+        assert_eq!(bind, "127.0.0.1:3000".parse::<SocketAddr>().unwrap());
+    }
+
+    #[rstest]
+    #[case::any_port("127.0.0.1:0", "127.0.0.1:0")]
+    #[case::the_lan("0.0.0.0:8080", "0.0.0.0:8080")]
+    #[case::ipv6("[::1]:3000", "[::1]:3000")]
+    fn serve_takes_an_address_and_port(#[case] given: &str, #[case] expected: &str) {
+        let cli = parse(&["serve", "--bind", given]).unwrap();
+        let Commands::Serve { bind, .. } = cli.command else {
+            panic!("expected serve, got {:?}", cli.command);
+        };
+        assert_eq!(bind, expected.parse::<SocketAddr>().unwrap());
+    }
+
+    // A host name or a missing port is a usage error, before anything is connected.
+    #[rstest]
+    #[case::no_port("127.0.0.1")]
+    #[case::a_host_name("localhost:3000")]
+    #[case::port_too_large("127.0.0.1:70000")]
+    fn serve_rejects_a_bind_that_is_not_an_address_and_port(#[case] given: &str) {
+        let err = parse(&["serve", "--bind", given]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ValueValidation);
+    }
+
     // ---- embedding provider ----
 
     #[test]
@@ -495,6 +567,7 @@ mod tests {
     #[case::ingest(&["ingest", "-i", "pdfs"])]
     #[case::query(&["query", "a question"])]
     #[case::doctor(&["doctor"])]
+    #[case::serve(&["serve"])]
     fn every_command_accepts_the_provider_flag(#[case] args: &[&str]) {
         let mut args = args.to_vec();
         args.extend(["--provider-kind", "hash"]);
@@ -504,7 +577,8 @@ mod tests {
         let connection = match cli.command {
             Commands::Ingest { connection, .. }
             | Commands::Query { connection, .. }
-            | Commands::Doctor { connection } => connection,
+            | Commands::Doctor { connection }
+            | Commands::Serve { connection, .. } => connection,
         };
         assert!(matches!(connection.provider_kind, ProviderKind::Hash));
     }
@@ -706,6 +780,7 @@ mod tests {
     #[case::ingest(&["ingest", "-i", "pdfs"])]
     #[case::query(&["query", "a question"])]
     #[case::doctor(&["doctor"])]
+    #[case::serve(&["serve"])]
     fn every_command_accepts_the_request_settings(#[case] args: &[&str]) {
         let mut args = args.to_vec();
         args.extend(["--request-timeout-secs", "30", "--max-attempts", "3"]);
@@ -715,7 +790,8 @@ mod tests {
         let connection = match cli.command {
             Commands::Ingest { connection, .. }
             | Commands::Query { connection, .. }
-            | Commands::Doctor { connection } => connection,
+            | Commands::Doctor { connection }
+            | Commands::Serve { connection, .. } => connection,
         };
         assert_eq!(connection.request_timeout_secs, 30);
         assert_eq!(connection.max_attempts, 3);

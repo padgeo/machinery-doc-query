@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Machinery manuals{% endblock %}</title>
+  <script src="/assets/htmx.min.js"></script>
+  <style>
+    :root { color-scheme: light dark; --accent: #1f6feb; --muted: #6e7781; }
+    body { font: 16px/1.5 system-ui, sans-serif; max-width: 52rem; margin: 2rem auto; padding: 0 1rem; }
+    h1 { font-size: 1.5rem; margin-bottom: 0.25rem; }
+    .lead { color: var(--muted); margin-top: 0; }
+    form { display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; }
+    input[type=text] { flex: 1 1 20rem; font: inherit; padding: 0.5rem 0.75rem; }
+    button { font: inherit; padding: 0.5rem 1rem; background: var(--accent); color: white; border: 0; border-radius: 4px; cursor: pointer; }
+    #thinking { display: none; color: var(--muted); }
+    #thinking.htmx-request { display: inline; }
+  </style>
+</head>
+<body>
+  {% block content %}{% endblock %}
+</body>
+</html>
