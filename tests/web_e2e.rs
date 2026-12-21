@@ -5,7 +5,11 @@
 
 mod common;
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use axum::{
     body::Body,
@@ -23,7 +27,7 @@ use machinery_doc_query::{
     cli::{ConnectionArgs, ProviderKind},
     config::AzureUse,
     vector_store::qdrant::QdrantStore,
-    web::{AppState, open_docs_dir, router},
+    web::{AppState, DEFAULT_ASK_TIMEOUT, open_docs_dir, router},
 };
 use serde_json::json;
 use tower::ServiceExt;
@@ -96,6 +100,7 @@ async fn hash_state(collection: &str) -> Arc<AppState> {
     Arc::new(AppState {
         app,
         docs_dir: None,
+        ask_timeout: DEFAULT_ASK_TIMEOUT,
     })
 }
 
@@ -110,6 +115,7 @@ async fn hash_state_with_docs(collection: &str, docs_dir: &std::path::Path) -> A
     Arc::new(AppState {
         app,
         docs_dir: Some(open_docs_dir(docs_dir).unwrap()),
+        ask_timeout: DEFAULT_ASK_TIMEOUT,
     })
 }
 
@@ -121,6 +127,7 @@ async fn azure_state(collection: &str, azure: &MockServer) -> Arc<AppState> {
     Arc::new(AppState {
         app,
         docs_dir: None,
+        ask_timeout: DEFAULT_ASK_TIMEOUT,
     })
 }
 
@@ -403,4 +410,37 @@ async fn a_rejected_chat_deployment_fails_its_check_with_a_hint() {
     assert_eq!(badge_of(&html, "Chat"), "fail");
     assert!(html.contains(r#"class="hint""#), "got: {html}");
     assert!(html.contains("1 check failed."), "got: {html}");
+}
+
+// ---- the time limit ----
+
+// A model that takes 5 s to answer, and a limit of 1 s: the page says it took too long, after
+// about the limit and not after the model.
+#[tokio::test]
+async fn a_slow_model_is_stopped_at_the_time_limit() {
+    stored("web_slow_model").await;
+    let answer = json!({"summary": "Too late.", "unable_to_answer": true, "steps": []});
+    let azure = azure(model_says(&answer).set_delay(Duration::from_secs(5)), 1).await;
+    let args = args("web_slow_model", ProviderKind::Azure, Some(&azure));
+    let app = App::connect(args, AzureUse::EmbeddingsAndChat)
+        .await
+        .unwrap();
+    let state = Arc::new(AppState {
+        app,
+        docs_dir: None,
+        ask_timeout: Duration::from_secs(1),
+    });
+
+    let started = Instant::now();
+    let (status, html) = ask(state, &[("question", TEXTS[0])]).await;
+
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+    assert!(html.contains("The answer took too long."), "got: {html}");
+    assert!(html.contains("stopped after 1 seconds"), "got: {html}");
+    assert!(!html.contains("Too late."), "got: {html}");
 }

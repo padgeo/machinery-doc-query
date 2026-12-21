@@ -9,7 +9,7 @@ use crate::{
 };
 use anyhow::{Context, Error, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum, value_parser};
-use std::{fmt::Display, net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{fmt::Display, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 #[derive(ValueEnum, Clone, Debug)]
 pub enum ProviderKind {
@@ -95,6 +95,14 @@ enum Commands {
         /// link that opens the PDF at the cited page. Only PDF files are served.
         #[arg(long)]
         docs_dir: Option<PathBuf>,
+        /// Seconds a question may take before the page stops it and says so. Without a limit a
+        /// slow model would leave the page waiting for minutes, through every retry.
+        #[arg(
+            long,
+            default_value_t = web::DEFAULT_ASK_TIMEOUT.as_secs(),
+            value_parser = value_parser!(u64).range(1..)
+        )]
+        web_timeout_secs: u64,
         #[command(flatten)]
         connection: ConnectionArgs,
     },
@@ -210,8 +218,12 @@ pub async fn open_cli() -> Result<()> {
         Commands::Serve {
             bind,
             docs_dir,
+            web_timeout_secs,
             connection,
-        } => process_serve(bind, docs_dir, connection).await,
+        } => {
+            let ask_timeout = Duration::from_secs(web_timeout_secs);
+            process_serve(bind, docs_dir, ask_timeout, connection).await
+        }
     }
 }
 
@@ -316,6 +328,7 @@ async fn process_doctor(connection: ConnectionArgs) -> Result<()> {
 async fn process_serve(
     bind: SocketAddr,
     docs_dir: Option<PathBuf>,
+    ask_timeout: Duration,
     connection: ConnectionArgs,
 ) -> Result<()> {
     let docs_dir = docs_dir.as_deref().map(web::open_docs_dir).transpose()?;
@@ -332,7 +345,12 @@ async fn process_serve(
     if let Some(dir) = &docs_dir {
         println!("Serving the PDFs in {}", dir.display());
     }
-    web::serve(listener, Arc::new(AppState { app, docs_dir }), ctrl_c())
+    let state = AppState {
+        app,
+        docs_dir,
+        ask_timeout,
+    };
+    web::serve(listener, Arc::new(state), ctrl_c())
         .await
         .context("The web server stopped")?;
     Ok(())
@@ -548,6 +566,42 @@ mod tests {
             panic!("expected serve");
         };
         assert_eq!(docs_dir, Some(PathBuf::from("manuals")));
+    }
+
+    #[test]
+    fn serve_stops_a_question_after_90_seconds_unless_told_otherwise() {
+        let Commands::Serve {
+            web_timeout_secs, ..
+        } = parse(&["serve"]).unwrap().command
+        else {
+            panic!("expected serve");
+        };
+        assert_eq!(web_timeout_secs, 90);
+
+        let cli = parse(&["serve", "--web-timeout-secs", "300"]).unwrap();
+        let Commands::Serve {
+            web_timeout_secs, ..
+        } = cli.command
+        else {
+            panic!("expected serve");
+        };
+        assert_eq!(web_timeout_secs, 300);
+    }
+
+    // 0 would stop every question at once.
+    #[rstest]
+    #[case::zero("0")]
+    #[case::negative("-5")]
+    #[case::not_a_number("soon")]
+    fn serve_refuses_a_time_limit_below_one_second(#[case] given: &str) {
+        let err = parse(&["serve", "--web-timeout-secs", given]).unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                ErrorKind::ValueValidation | ErrorKind::UnknownArgument
+            ),
+            "got: {err}"
+        );
     }
 
     // A host name or a missing port is a usage error, before anything is connected.

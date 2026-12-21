@@ -7,7 +7,7 @@
 mod docs;
 mod views;
 
-use std::{future::Future, io, net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{future::Future, io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{
     Form, Router,
@@ -21,6 +21,8 @@ use axum::{
 };
 use serde::Deserialize;
 use tokio::net::TcpListener;
+use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
+use tracing::Level;
 
 use crate::app::App;
 pub use docs::{doc_href, open_docs_dir};
@@ -36,7 +38,13 @@ pub struct AppState {
     /// The ingested folder, from `--docs-dir` and checked by `open_docs_dir`. With it, the PDFs
     /// are served and the sources are links; without it, the sources are plain text.
     pub docs_dir: Option<PathBuf>,
+    /// How long a question may take before the page gives up on it: `--web-timeout-secs`.
+    pub ask_timeout: Duration,
 }
+
+/// How long a question may take by default. The CLI can wait out every retry of every request
+/// (minutes in the worst case); a person at a browser cannot.
+pub const DEFAULT_ASK_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Every route of the server.
 pub fn router(state: Arc<AppState>) -> Router {
@@ -50,7 +58,15 @@ pub fn router(state: Arc<AppState>) -> Router {
     if let Some(dir) = &state.docs_dir {
         router = router.nest(docs::DOCS_PREFIX, docs::docs_router(dir));
     }
-    router.with_state(state)
+    // One log line per request when it ends, with the method, the path, the status and how
+    // long it took, at level INFO: shown with RUST_LOG=info, hidden by default. Form bodies, and
+    // so the questions, are not logged. A failed request is not logged a second time: `ask`
+    // logs the error itself, with its causes.
+    let request_log = TraceLayer::new_for_http()
+        .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
+        .on_response(DefaultOnResponse::new().level(Level::INFO))
+        .on_failure(());
+    router.with_state(state).layer(request_log)
 }
 
 /// Answers requests on `listener` until `shutdown` completes, then lets the requests that are
@@ -153,7 +169,8 @@ pub fn read_form(form: &AskForm) -> Result<AskRequest, String> {
 /// Answers the ask form. htmx sends `HX-Request` and gets only the answer, to put under the
 /// form; without JavaScript the browser gets the whole page with the answer in it. A form
 /// problem is a 422 and a failure a 500, both with a fragment that says what went wrong; the
-/// failure is logged too.
+/// failure is logged too. A question that takes longer than `ask_timeout` is stopped (the
+/// requests it was waiting for are dropped) and is a 504 that says so.
 async fn ask(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -164,23 +181,29 @@ async fn ask(
             StatusCode::UNPROCESSABLE_ENTITY,
             AnswerView::FormProblem { message },
         ),
-        Ok(request) => match state
-            .app
-            .ask(&request.question, request.top_k, request.retrieval_only)
-            .await
-        {
-            Ok(asked) => (
-                StatusCode::OK,
-                AnswerView::from_asked(asked, state.docs_dir.is_some()),
-            ),
-            Err(err) => {
-                tracing::error!("Could not answer {:?}: {err:#}", request.question);
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    AnswerView::from_error(&err),
-                )
+        Ok(request) => {
+            let asking = state
+                .app
+                .ask(&request.question, request.top_k, request.retrieval_only);
+            match tokio::time::timeout(state.ask_timeout, asking).await {
+                Ok(Ok(asked)) => (
+                    StatusCode::OK,
+                    AnswerView::from_asked(asked, state.docs_dir.is_some()),
+                ),
+                Ok(Err(err)) => {
+                    tracing::error!("Could not answer a question: {err:#}");
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        AnswerView::from_error(&err),
+                    )
+                }
+                Err(_) => {
+                    let seconds = state.ask_timeout.as_secs();
+                    tracing::warn!("Stopped a question after {seconds} s");
+                    (StatusCode::GATEWAY_TIMEOUT, AnswerView::TooSlow { seconds })
+                }
             }
-        },
+        }
     };
     if headers.contains_key("hx-request") {
         (status, AnswerFragment { view }).into_response()
@@ -226,7 +249,17 @@ mod tests {
     // The hash provider and a Qdrant that is never contacted: none of these routes asks the
     // `App` anything, and `App::new` connects to nothing.
     fn state() -> Arc<AppState> {
-        let args = ConnectionArgs {
+        let app = App::new(connection_args(), AzureUse::Nothing)
+            .expect("the hash provider needs no setting");
+        Arc::new(AppState {
+            app,
+            docs_dir: None,
+            ask_timeout: DEFAULT_ASK_TIMEOUT,
+        })
+    }
+
+    fn connection_args() -> ConnectionArgs {
+        ConnectionArgs {
             endpoint: None,
             api_key: None,
             api_version: "2024-08-01-preview".to_string(),
@@ -239,12 +272,7 @@ mod tests {
             provider_kind: ProviderKind::Hash,
             request_timeout_secs: 120,
             max_attempts: 5,
-        };
-        let app = App::new(args, AzureUse::Nothing).expect("the hash provider needs no setting");
-        Arc::new(AppState {
-            app,
-            docs_dir: None,
-        })
+        }
     }
 
     // The status, the content type and the body of one request.
@@ -454,6 +482,50 @@ mod tests {
         assert!(body.contains(r#"class="error""#), "got: {body}");
     }
 
+    // ---- the time limit ----
+
+    // A Qdrant that takes the connection and never answers, so a question waits forever: the
+    // listener is kept, and nothing reads from it.
+    #[tokio::test]
+    async fn a_question_that_takes_too_long_is_stopped_with_a_504() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let app = App::new(
+            ConnectionArgs {
+                qdrant_url: format!("http://{}", silent.local_addr().unwrap()),
+                ..connection_args()
+            },
+            AzureUse::Nothing,
+        )
+        .unwrap();
+        let state = Arc::new(AppState {
+            app,
+            docs_dir: None,
+            ask_timeout: Duration::from_millis(300),
+        });
+        let request = Request::builder()
+            .method("POST")
+            .uri("/ask")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header("HX-Request", "true")
+            .body(Body::from("question=How+do+I+drain+it%3F"))
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let response =
+            tokio::time::timeout(Duration::from_secs(10), router(state).oneshot(request))
+                .await
+                .expect("the time limit stopped nothing")
+                .unwrap();
+
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(body.contains("The answer took too long."), "got: {body}");
+        assert!(body.contains("--web-timeout-secs"), "got: {body}");
+        drop(silent);
+    }
+
     // ---- the status page ----
 
     // Loading the page runs nothing. If it did, the Qdrant of the state (a closed port) would
@@ -532,6 +604,7 @@ mod tests {
         let state = Arc::new(AppState {
             app: Arc::into_inner(state()).unwrap().app,
             docs_dir: Some(open_docs_dir(folder.path()).unwrap()),
+            ask_timeout: DEFAULT_ASK_TIMEOUT,
         });
         let request = Request::builder()
             .uri("/docs/boiler.pdf")

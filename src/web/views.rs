@@ -66,6 +66,8 @@ pub enum AnswerView {
         message: String,
         causes: Vec<String>,
     },
+    /// Asking took longer than the server allows, `--web-timeout-secs`, and was stopped.
+    TooSlow { seconds: u64 },
 }
 
 #[derive(Debug, PartialEq)]
@@ -536,6 +538,15 @@ mod tests {
             note: None,
         });
         assert!(html.contains("No matching passages found."), "got: {html}");
+    }
+
+    #[test]
+    fn the_too_slow_fragment_says_how_long_and_how_to_change_it() {
+        let html = fragment(AnswerView::TooSlow { seconds: 90 });
+        assert!(html.contains(r#"class="error""#), "got: {html}");
+        assert!(html.contains("The answer took too long."), "got: {html}");
+        assert!(html.contains("stopped after 90 seconds"), "got: {html}");
+        assert!(html.contains("--web-timeout-secs"), "got: {html}");
     }
 
     #[test]

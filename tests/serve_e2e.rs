@@ -12,8 +12,17 @@ use std::{
 };
 
 use assert_cmd::Command as AssertCommand;
-use common::qdrant_url;
+use common::{
+    azure::{API_KEY, API_VERSION, HASH_SIZE, azure, model_says},
+    qdrant_url,
+};
+use machinery_doc_query::{
+    ai::{hash_provider::HashProvider, provider::EmbeddingProvider},
+    chunk::Chunk,
+    vector_store::qdrant::QdrantStore,
+};
 use predicates::prelude::*;
+use serde_json::json;
 use tempfile::TempDir;
 
 // The binary in an empty folder with an empty environment, so neither a .env file nor the
@@ -52,15 +61,16 @@ impl Drop for Server {
 
 // Starts `serve` on a port the system picks and reads the address from the line it prints.
 fn start(bind: &str) -> Server {
-    start_with(bind, &[])
+    start_with(bind, &[], &[])
 }
 
-// `start` with more arguments after `--bind`.
-fn start_with(bind: &str, more: &[&str]) -> Server {
+// `start` with more arguments after `--bind`, and more environment variables.
+fn start_with(bind: &str, more: &[&str], env: &[(&str, &str)]) -> Server {
     let folder = TempDir::new().unwrap();
     let mut child = serve_command(&folder, qdrant_url(), "hash")
         .args(["serve", "--bind", bind])
         .args(more)
+        .envs(env.iter().copied())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -229,6 +239,7 @@ fn the_docs_folder_serves_its_pdfs_and_nothing_else() {
     let server = start_with(
         "127.0.0.1:0",
         &["--docs-dir", docs.path().to_str().unwrap()],
+        &[],
     );
 
     let pdf = get(server.addr, "/docs/pump%20manual.pdf");
@@ -243,4 +254,143 @@ fn the_docs_folder_serves_its_pdfs_and_nothing_else() {
     let env = get(server.addr, "/docs/.env");
     assert!(env.starts_with("HTTP/1.0 404"), "got: {env}");
     assert!(!env.contains("secret"), "got: {env}");
+}
+
+// With RUST_LOG=info every request gets a line on stderr, with its method, path and status,
+// and the question in a form is not in it. Without RUST_LOG there is none (the other tests).
+#[test]
+fn requests_are_logged_with_rust_log_info_and_questions_are_not() {
+    let mut server = start_with("127.0.0.1:0", &[], &[("RUST_LOG", "info")]);
+    get(server.addr, "/health");
+    let mut socket = TcpStream::connect(server.addr).unwrap();
+    let form = "question=my+secret+question";
+    write!(
+        socket,
+        "POST /ask HTTP/1.0\r\nHost: {}\r\nHX-Request: true\r\n\
+         Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{form}",
+        server.addr,
+        form.len()
+    )
+    .unwrap();
+    let mut answer = String::new();
+    socket.read_to_string(&mut answer).unwrap();
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+    let mut stderr = String::new();
+    server
+        .child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    let health = stderr
+        .lines()
+        .find(|line| line.contains("uri=/health"))
+        .unwrap_or_else(|| panic!("no line for /health: {stderr}"));
+    assert!(
+        health.contains("INFO") && health.contains("method=GET") && health.contains("status=200"),
+        "got: {health}"
+    );
+    assert!(stderr.contains("method=POST uri=/ask"), "got: {stderr}");
+    assert!(
+        !stderr.contains("secret"),
+        "the question was logged: {stderr}"
+    ); // The collection does not exist, so asking failed: one error line, with the reason.
+    let errors: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.contains("ERROR"))
+        .collect();
+    assert_eq!(errors.len(), 1, "got: {stderr}");
+    assert!(errors[0].contains("Run ingest first."), "got: {stderr}");
+}
+
+// The default level is warn, so a request writes nothing to stderr.
+#[test]
+fn requests_are_not_logged_by_default() {
+    let mut server = start("127.0.0.1:0");
+    get(server.addr, "/health");
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+    let mut stderr = String::new();
+    server
+        .child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(!stderr.contains("uri=/health"), "got: {stderr}");
+}
+
+// --web-timeout-secs reaches the server: with a model that takes 5 s and a limit of 1 s, the
+// page says it took too long after about a second.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_time_limit_flag_stops_a_slow_answer() {
+    let store = QdrantStore::connect(qdrant_url(), None).unwrap();
+    let text = "Open the drain valve slowly.";
+    let vectors = HashProvider {
+        dimensions: HASH_SIZE,
+    }
+    .embed(&[text])
+    .await
+    .unwrap();
+    let chunk = Chunk {
+        source_file: "manual.pdf".into(),
+        page_number: 1,
+        chunk_index: 0,
+        text: text.to_owned(),
+    };
+    store
+        .ensure_collection("serve_time_limit", u64::from(HASH_SIZE), true)
+        .await
+        .unwrap();
+    store
+        .upsert_chunks("serve_time_limit", &[chunk], &vectors)
+        .await
+        .unwrap();
+    let answer = json!({"summary": "Too late.", "unable_to_answer": true, "steps": []});
+    let azure = azure(model_says(&answer).set_delay(Duration::from_secs(5)), 1).await;
+    let uri = azure.uri();
+
+    let (status_line, elapsed) = tokio::task::spawn_blocking(move || {
+        let env = [
+            ("EMBEDDING_PROVIDER", "azure"),
+            ("QDRANT_COLLECTION", "serve_time_limit"),
+            ("AZURE_OPENAI_ENDPOINT", uri.as_str()),
+            ("AZURE_OPENAI_API_KEY", API_KEY),
+            ("AZURE_OPENAI_API_VERSION", API_VERSION),
+            ("AZURE_OPENAI_EMBEDDING_DEPLOYMENT", "emb-e2e"),
+            ("AZURE_OPENAI_CHAT_DEPLOYMENT", "chat-e2e"),
+        ];
+        let server = start_with("127.0.0.1:0", &["--web-timeout-secs", "1"], &env);
+        let started = std::time::Instant::now();
+        let mut socket = TcpStream::connect(server.addr).unwrap();
+        let form = "question=Open+the+drain+valve+slowly.";
+        write!(
+            socket,
+            "POST /ask HTTP/1.0\r\nHost: {}\r\nHX-Request: true\r\n\
+             Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{form}",
+            server.addr,
+            form.len()
+        )
+        .unwrap();
+        let mut answer = String::new();
+        socket.read_to_string(&mut answer).unwrap();
+        (answer, started.elapsed())
+    })
+    .await
+    .unwrap();
+
+    assert!(elapsed < Duration::from_secs(4), "took {elapsed:?}");
+    assert!(
+        status_line.starts_with("HTTP/1.0 504"),
+        "got: {status_line}"
+    );
+    assert!(
+        status_line.contains("stopped after 1 seconds"),
+        "got: {status_line}"
+    );
 }

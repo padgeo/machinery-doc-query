@@ -53,4 +53,8 @@
   </ol>
   {% endif %}
 </div>
+{% when AnswerView::TooSlow { seconds } %}
+<div class="error">
+  <p><strong>The answer took too long.</strong> It was stopped after {{ seconds }} seconds. Try again, or ask a narrower question. The limit is set with <code>--web-timeout-secs</code>.</p>
+</div>
 {% endmatch %}
