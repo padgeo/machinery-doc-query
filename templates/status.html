@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+
+{% block title %}Status · Machinery manuals{% endblock %}
+
+{% block content %}
+<h1>Status</h1>
+<p class="lead">Checks the settings, Qdrant and Azure OpenAI, and says what to fix. The checks send real requests to Azure, so they only run when you press the button.</p>
+
+<form method="post" action="/status/check" hx-post="/status/check" hx-target="#report" hx-indicator="#thinking">
+  <button type="submit">Run checks</button>
+  <span id="thinking">Checking…</span>
+</form>
+
+<div id="report">
+{%- if let Some(report) = report %}
+{% include "_report.html" %}
+{%- endif %}
+</div>
+{% endblock %}

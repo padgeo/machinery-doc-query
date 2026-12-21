@@ -27,9 +27,22 @@
     .passages .text { white-space: pre-line; margin: 0.25rem 0 1rem; }
     .error { padding: 0.5rem 1rem; border-left: 4px solid #cf222e; background: rgba(207, 34, 46, 0.12); }
     h2 { font-size: 1.1rem; }
+    nav { margin-bottom: 1.5rem; display: flex; gap: 1rem; }
+    nav a { color: var(--accent); text-decoration: none; font-weight: 600; }
+    #report { margin-top: 1.5rem; }
+    .report { border-collapse: collapse; width: 100%; }
+    .report th, .report td { text-align: left; vertical-align: top; padding: 0.5rem 0.75rem 0.5rem 0; border-bottom: 1px solid rgba(110, 119, 129, 0.3); }
+    .badge { display: inline-block; min-width: 4.5rem; text-align: center; padding: 0.1rem 0.5rem; border-radius: 1rem; font-size: 0.85em; font-weight: 600; color: white; }
+    .badge.ok { background: #1a7f37; }
+    .badge.warn { background: #9a6700; }
+    .badge.fail { background: #cf222e; }
+    .badge.skip { background: #6e7781; }
+    .hint { color: var(--muted); font-size: 0.9em; margin-top: 0.25rem; }
+    .summary.failed { color: #cf222e; }
   </style>
 </head>
 <body>
+  <nav><a href="/">Ask</a> <a href="/status">Status</a></nav>
   {% block content %}{% endblock %}
 </body>
 </html>

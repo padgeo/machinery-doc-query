@@ -12,6 +12,7 @@ use crate::{
     answer::{Answer, AnswerStep, Source},
     app::Asked,
     chunk::RetrievedChunk,
+    doctor::{Check, Report, Status},
 };
 
 /// The ask page. `answer` is shown under the form when the form was sent without JavaScript;
@@ -174,6 +175,68 @@ fn passage_view(found: &RetrievedChunk, link: bool) -> PassageView {
         href: link
             .then(|| doc_href(&chunk.source_file, chunk.page_number))
             .flatten(),
+    }
+}
+
+/// The status page. `report` is shown when the checks were run without JavaScript; with htmx
+/// only `ReportFragment` is sent. Loading the page runs nothing: the checks send real requests
+/// to Azure, which cost tokens and can take seconds.
+#[derive(Template, WebTemplate)]
+#[template(path = "status.html")]
+pub struct StatusPage {
+    pub report: Option<ReportView>,
+}
+
+/// Only the report, for htmx to put in `#report`.
+#[derive(Template, WebTemplate)]
+#[template(path = "_report.html")]
+pub struct ReportFragment {
+    pub report: ReportView,
+}
+
+/// What `doctor` found, one row per check in the order they ran, and the summary line.
+#[derive(Debug, PartialEq)]
+pub struct ReportView {
+    pub checks: Vec<CheckView>,
+    pub summary: String,
+    /// Whether a check failed, to show the summary as an error.
+    pub failed: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct CheckView {
+    pub name: &'static str,
+    /// The CSS class of the badge: `ok`, `warn`, `fail` or `skip`.
+    pub class: &'static str,
+    /// The text of the badge.
+    pub label: &'static str,
+    pub message: String,
+    pub hint: Option<String>,
+}
+
+impl ReportView {
+    pub fn from_report(report: &Report) -> ReportView {
+        ReportView {
+            checks: report.checks.iter().map(check_view).collect(),
+            summary: report.summary(),
+            failed: report.failed() > 0,
+        }
+    }
+}
+
+fn check_view(check: &Check) -> CheckView {
+    let (class, label) = match check.status {
+        Status::Ok => ("ok", "OK"),
+        Status::Warn => ("warn", "Warning"),
+        Status::Fail => ("fail", "Failed"),
+        Status::Skipped => ("skip", "Skipped"),
+    };
+    CheckView {
+        name: check.name,
+        class,
+        label,
+        message: check.message.clone(),
+        hint: check.hint.clone(),
     }
 }
 
@@ -562,5 +625,148 @@ mod tests {
         assert!(page.contains(r#"value="""#), "got: {page}");
         assert!(!page.contains("checked"), "got: {page}");
         assert!(!page.contains("Unable"), "got: {page}");
+    }
+
+    // ---- the status page ----
+
+    fn report() -> Report {
+        Report {
+            checks: vec![
+                Check {
+                    name: "Settings",
+                    status: Status::Ok,
+                    message: "every setting is there".to_owned(),
+                    hint: None,
+                },
+                Check {
+                    name: "Qdrant",
+                    status: Status::Warn,
+                    message: "no collection machinery_docs yet".to_owned(),
+                    hint: Some("run ingest".to_owned()),
+                },
+                Check {
+                    name: "Embeddings",
+                    status: Status::Fail,
+                    message: "401 Access denied".to_owned(),
+                    hint: Some("check AZURE_OPENAI_API_KEY".to_owned()),
+                },
+                Check::skipped("Chat", "the embeddings check failed"),
+            ],
+        }
+    }
+
+    #[test]
+    fn every_check_gets_a_badge_in_the_order_it_ran() {
+        let view = ReportView::from_report(&report());
+
+        let rows: Vec<_> = view
+            .checks
+            .iter()
+            .map(|check| (check.name, check.class, check.label))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("Settings", "ok", "OK"),
+                ("Qdrant", "warn", "Warning"),
+                ("Embeddings", "fail", "Failed"),
+                ("Chat", "skip", "Skipped"),
+            ]
+        );
+        assert_eq!(view.summary, "1 check failed, 1 warning.");
+        assert!(view.failed);
+        assert_eq!(view.checks[1].hint.as_deref(), Some("run ingest"));
+    }
+
+    #[test]
+    fn a_report_without_failures_is_not_failed() {
+        let mut report = report();
+        report.checks.retain(|check| check.status != Status::Fail);
+        let view = ReportView::from_report(&report);
+        assert!(!view.failed);
+        assert_eq!(view.summary, "All checks passed, with 1 warning.");
+    }
+
+    #[test]
+    fn the_report_fragment_shows_each_row_with_its_hint_then_the_summary() {
+        let html = ReportFragment {
+            report: ReportView::from_report(&report()),
+        }
+        .render()
+        .unwrap();
+
+        let settings = html.find("Settings").expect("Settings");
+        let qdrant = html
+            .find("no collection machinery_docs yet")
+            .expect("Qdrant");
+        let hint = html.find("run ingest").expect("its hint");
+        let embeddings = html.find("401 Access denied").expect("Embeddings");
+        let chat = html.find("the embeddings check failed").expect("Chat");
+        let summary = html.find("1 check failed, 1 warning.").expect("summary");
+        assert!(
+            settings < qdrant
+                && qdrant < hint
+                && hint < embeddings
+                && embeddings < chat
+                && chat < summary,
+            "out of order: {html}"
+        );
+        for badge in [
+            r#"class="badge ok">OK<"#,
+            r#"class="badge warn">Warning<"#,
+            r#"class="badge fail">Failed<"#,
+            r#"class="badge skip">Skipped<"#,
+        ] {
+            assert!(html.contains(badge), "no {badge}: {html}");
+        }
+        assert!(html.contains(r#"class="summary failed""#), "got: {html}");
+    }
+
+    // A message can hold what a server answered: shown as text, like the answers.
+    #[test]
+    fn the_report_is_escaped() {
+        const TAG: &str = "<script>alert(1)</script>";
+        let report = Report {
+            checks: vec![Check {
+                name: "Qdrant",
+                status: Status::Fail,
+                message: TAG.to_owned(),
+                hint: Some(TAG.to_owned()),
+            }],
+        };
+        let html = ReportFragment {
+            report: ReportView::from_report(&report),
+        }
+        .render()
+        .unwrap();
+        assert!(!html.contains("<script"), "not escaped: {html}");
+        assert_eq!(html.matches("&#60;script&#62;").count(), 2, "got: {html}");
+    }
+
+    #[test]
+    fn the_status_page_has_the_button_and_no_report_until_it_is_pressed() {
+        let page = StatusPage { report: None }.render().unwrap();
+
+        assert!(
+            page.contains(r#"<form method="post" action="/status/check""#),
+            "the button works without JavaScript too: {page}"
+        );
+        assert!(page.contains(r#"hx-post="/status/check""#), "got: {page}");
+        assert!(page.contains("Run checks"), "got: {page}");
+        assert!(page.contains(r#"id="report""#), "got: {page}");
+        assert!(!page.contains(r#"class="badge"#), "no report yet: {page}");
+    }
+
+    #[test]
+    fn both_pages_link_to_each_other() {
+        let status = StatusPage { report: None }.render().unwrap();
+        let ask = AskPage::empty().render().unwrap();
+        for page in [status, ask] {
+            assert!(page.contains(r#"<a href="/">Ask</a>"#), "got: {page}");
+            assert!(
+                page.contains(r#"<a href="/status">Status</a>"#),
+                "got: {page}"
+            );
+        }
     }
 }

@@ -50,6 +50,8 @@ pub enum Asked {
 /// Everything a question needs, connected once: the settings, Qdrant, the embedding provider and
 /// the chat model.
 pub struct App {
+    /// The settings as given, for `doctor`, which checks them itself.
+    args: ConnectionArgs,
     provider_kind: ProviderKind,
     config: AppConfig,
     store: QdrantStore,
@@ -78,12 +80,13 @@ impl App {
     /// that do not touch Qdrant.
     pub fn new(args: ConnectionArgs, azure: AzureUse) -> Result<App> {
         let provider_kind = args.provider_kind.clone();
-        let config = AppConfig::new(args, azure)?;
+        let config = AppConfig::new(args.clone(), azure)?;
         let store =
             QdrantStore::connect(config.qdrant_url.as_str(), config.qdrant_api_key.as_deref())?;
         let embedder = build_provider(&provider_kind, &config, DEFAULT_BATCH_SIZE);
         let chat = build_chat_provider(&config);
         Ok(App {
+            args,
             provider_kind,
             config,
             store,
@@ -95,6 +98,11 @@ impl App {
     /// The provider the settings chose, the way the flag spells it.
     pub fn provider_kind(&self) -> &ProviderKind {
         &self.provider_kind
+    }
+
+    /// Runs every `doctor` check with the settings this `App` was made with: see `doctor`.
+    pub async fn doctor(&self) -> Report {
+        doctor(self.args.clone()).await
     }
 
     /// Finds the `top_k` passages closest to `question` and asks the model for an answer, unless
@@ -785,6 +793,23 @@ mod tests {
 
     // ---- doctor (moved from cli.rs) ----
 
+    // The App runs doctor with its own settings: the Qdrant it was made with is the one checked.
+    #[tokio::test]
+    async fn an_app_runs_doctor_with_its_own_settings() {
+        let qdrant = no_qdrant();
+        let app = App::new(args(ProviderKind::Hash, &qdrant), AzureUse::Nothing).unwrap();
+
+        let report = app.doctor().await;
+
+        assert_eq!(report, doctor(args(ProviderKind::Hash, &qdrant)).await);
+        let qdrant_check = &report.checks[1];
+        assert_eq!(qdrant_check.status, Status::Fail);
+        assert!(
+            qdrant_check.message.contains(&qdrant),
+            "got: {qdrant_check:?}"
+        );
+    }
+
     // Every check is in the report, in order, also when one of them fails. The hash provider
     // makes no request and has no chat model, so those two are skipped.
     #[tokio::test]
@@ -855,6 +880,7 @@ mod tests {
     fn the_futures_a_web_server_awaits_can_move_between_threads(app: &App) {
         fn sendable<T: Send>(_: &T) {}
         sendable(&app.ask("question", 5, false));
+        sendable(&app.doctor());
         sendable(&doctor(args(ProviderKind::Hash, "http://localhost:6334")));
         sendable(&App::connect(
             args(ProviderKind::Hash, "http://localhost:6334"),

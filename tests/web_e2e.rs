@@ -124,6 +124,28 @@ async fn azure_state(collection: &str, azure: &MockServer) -> Arc<AppState> {
     })
 }
 
+// The status button, pressed with htmx: the status and the report.
+async fn run_checks(state: Arc<AppState>) -> (StatusCode, String) {
+    let request = Request::builder()
+        .method("POST")
+        .uri("/status/check")
+        .header("HX-Request", "true")
+        .body(Body::empty())
+        .unwrap();
+    let response = router(state).oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+// The badge in the row of one check.
+fn badge_of<'a>(html: &'a str, name: &str) -> &'a str {
+    let row = &html[html.find(&format!("<th>{name}</th>")).expect(name)..];
+    let start = row.find(r#"class="badge "#).expect("a badge") + r#"class="badge "#.len();
+    let end = start + row[start..].find('"').unwrap();
+    &row[start..end]
+}
+
 // The ask form, sent by htmx: the status and the fragment.
 async fn ask(state: Arc<AppState>, fields: &[(&str, &str)]) -> (StatusCode, String) {
     let body = url::form_urlencoded::Serializer::new(String::new())
@@ -328,4 +350,57 @@ async fn passages_only_never_asks_the_model() {
         "got: {html}"
     );
     assert!(!html.contains(HASH_NO_CHAT_NOTE), "got: {html}");
+}
+
+// ---- the status page ----
+
+// The hash provider asks Azure nothing: those two checks are skipped, and a skipped check is
+// not a failure.
+#[tokio::test]
+async fn the_status_checks_pass_with_the_hash_provider_and_a_running_qdrant() {
+    stored("web_status_hash").await;
+    let state = hash_state("web_status_hash").await;
+
+    let (status, html) = run_checks(state).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(badge_of(&html, "Settings"), "ok");
+    assert_eq!(badge_of(&html, "Qdrant"), "ok");
+    assert_eq!(badge_of(&html, "Embeddings"), "skip");
+    assert_eq!(badge_of(&html, "Chat"), "skip");
+    assert!(html.contains("All checks passed."), "got: {html}");
+}
+
+// With Azure the button asks it once for an embedding and once for an answer.
+#[tokio::test]
+async fn the_status_checks_ask_azure_once_each() {
+    stored("web_status_azure").await;
+    let answer = json!({"summary": "Connection test.", "unable_to_answer": true, "steps": []});
+    let azure = azure(model_says(&answer), 1).await;
+    let state = azure_state("web_status_azure", &azure).await;
+
+    let (status, html) = run_checks(state).await;
+
+    assert_eq!(status, StatusCode::OK);
+    for name in ["Settings", "Qdrant", "Embeddings", "Chat"] {
+        assert_eq!(badge_of(&html, name), "ok", "{name}: {html}");
+    }
+    assert!(html.contains("All checks passed."), "got: {html}");
+}
+
+// A failed check is shown with what to do, and the request itself still succeeds.
+#[tokio::test]
+async fn a_rejected_chat_deployment_fails_its_check_with_a_hint() {
+    stored("web_status_401").await;
+    let rejected = azure_rejects(401, "401", "Access denied due to invalid subscription key.");
+    let azure = azure(rejected, 1).await;
+    let state = azure_state("web_status_401", &azure).await;
+
+    let (status, html) = run_checks(state).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(badge_of(&html, "Embeddings"), "ok");
+    assert_eq!(badge_of(&html, "Chat"), "fail");
+    assert!(html.contains(r#"class="hint""#), "got: {html}");
+    assert!(html.contains("1 check failed."), "got: {html}");
 }

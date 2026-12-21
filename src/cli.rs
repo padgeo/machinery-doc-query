@@ -110,7 +110,7 @@ fn parse_question(raw: &str) -> Result<String, String> {
     }
 }
 
-#[derive(Args, Debug)]
+#[derive(Args, Clone, Debug)]
 pub struct ConnectionArgs {
     /// Azure OpenAI endpoint, for example https://my-resource.openai.azure.com.
     #[arg(long, env = "AZURE_OPENAI_ENDPOINT")]

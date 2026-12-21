@@ -24,7 +24,7 @@ use tokio::net::TcpListener;
 
 use crate::app::App;
 pub use docs::{doc_href, open_docs_dir};
-use views::{AnswerFragment, AnswerView, AskPage};
+use views::{AnswerFragment, AnswerView, AskPage, ReportFragment, ReportView, StatusPage};
 
 /// htmx 2.0.11, the minified release file. It is served by the binary itself, so the page works
 /// offline and asks no third party for anything.
@@ -43,6 +43,8 @@ pub fn router(state: Arc<AppState>) -> Router {
     let mut router = Router::new()
         .route("/", get(ask_page))
         .route("/ask", post(ask))
+        .route("/status", get(status_page))
+        .route("/status/check", post(status_check))
         .route("/health", get(health))
         .route("/assets/htmx.min.js", get(htmx));
     if let Some(dir) = &state.docs_dir {
@@ -79,6 +81,25 @@ pub fn bind_warning(addr: &SocketAddr) -> Option<String> {
 
 async fn ask_page() -> AskPage {
     AskPage::empty()
+}
+
+async fn status_page() -> StatusPage {
+    StatusPage { report: None }
+}
+
+/// Runs every `doctor` check with the server's settings and shows the report: htmx gets only
+/// the report, a browser without JavaScript the whole page. A failed check is part of the
+/// report, not an error of the request, so the status is 200 either way.
+async fn status_check(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let report = ReportView::from_report(&state.app.doctor().await);
+    if headers.contains_key("hx-request") {
+        ReportFragment { report }.into_response()
+    } else {
+        StatusPage {
+            report: Some(report),
+        }
+        .into_response()
+    }
 }
 
 /// How many passages are found when the form does not say: the default of `query --top-k`.
@@ -433,6 +454,68 @@ mod tests {
         assert!(body.contains(r#"class="error""#), "got: {body}");
     }
 
+    // ---- the status page ----
+
+    // Loading the page runs nothing. If it did, the Qdrant of the state (a closed port) would
+    // show as a failed check.
+    #[tokio::test]
+    async fn the_status_page_runs_no_check() {
+        let (status, content_type, body) = send("GET", "/status").await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(content_type.as_deref(), Some("text/html; charset=utf-8"));
+        assert!(body.contains("Run checks"), "got: {body}");
+        assert!(!body.contains(r#"class="badge"#), "a check ran: {body}");
+    }
+
+    async fn run_checks(htmx: bool) -> (StatusCode, String) {
+        let mut request = Request::builder().method("POST").uri("/status/check");
+        if htmx {
+            request = request.header("HX-Request", "true");
+        }
+        let (status, _, body) = respond(request.body(Body::empty()).unwrap()).await;
+        (status, body)
+    }
+
+    // The hash provider makes no request to Azure, and Qdrant is a closed port: the settings
+    // pass, Qdrant fails, and the Azure checks are skipped. A failed check is still a 200.
+    #[tokio::test]
+    async fn the_button_runs_every_check_and_htmx_gets_the_report() {
+        let (status, body) = run_checks(true).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains("<form"), "a fragment, not the page: {body}");
+        let order: Vec<_> = ["Settings", "Qdrant", "Embeddings", "Chat"]
+            .iter()
+            .map(|name| body.find(&format!("<th>{name}</th>")).expect(name))
+            .collect();
+        assert!(order.is_sorted(), "out of order: {body}");
+        assert!(body.contains(r#"class="badge ok">OK<"#), "got: {body}");
+        assert!(
+            body.contains(r#"class="badge fail">Failed<"#),
+            "got: {body}"
+        );
+        assert!(
+            body.contains(r#"class="badge skip">Skipped<"#),
+            "got: {body}"
+        );
+        assert!(
+            body.contains("http://127.0.0.1:1"),
+            "names the Qdrant: {body}"
+        );
+        assert!(body.contains("1 check failed."), "got: {body}");
+    }
+
+    #[tokio::test]
+    async fn without_htmx_the_report_comes_in_the_page() {
+        let (status, body) = run_checks(false).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.starts_with("<!DOCTYPE html>"), "got: {body}");
+        assert!(body.contains("Run checks"), "got: {body}");
+        assert!(body.contains("1 check failed."), "got: {body}");
+    }
+
     // ---- the PDFs ----
 
     // Without --docs-dir nothing is served under /docs, not even a PDF in the working folder.
@@ -467,6 +550,7 @@ mod tests {
     #[case::unknown_asset("GET", "/assets/htmx.js", StatusCode::NOT_FOUND)]
     #[case::wrong_method("POST", "/health", StatusCode::METHOD_NOT_ALLOWED)]
     #[case::ask_is_a_post("GET", "/ask", StatusCode::METHOD_NOT_ALLOWED)]
+    #[case::checks_need_the_button("GET", "/status/check", StatusCode::METHOD_NOT_ALLOWED)]
     #[tokio::test]
     async fn other_requests_are_refused(
         #[case] method: &str,
