@@ -52,9 +52,15 @@ impl Drop for Server {
 
 // Starts `serve` on a port the system picks and reads the address from the line it prints.
 fn start(bind: &str) -> Server {
+    start_with(bind, &[])
+}
+
+// `start` with more arguments after `--bind`.
+fn start_with(bind: &str, more: &[&str]) -> Server {
     let folder = TempDir::new().unwrap();
     let mut child = serve_command(&folder, qdrant_url(), "hash")
         .args(["serve", "--bind", bind])
+        .args(more)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -122,6 +128,22 @@ fn a_stopped_qdrant_stops_serve_before_it_listens() {
         .stderr(predicate::str::contains(format!(
             "Cannot reach Qdrant at {qdrant}"
         )));
+}
+
+// A typo in --docs-dir is reported first: Qdrant is down here as well, and is not mentioned.
+#[test]
+fn a_missing_docs_folder_stops_serve_before_it_listens() {
+    let folder = TempDir::new().unwrap();
+    AssertCommand::from_std(serve_command(&folder, &no_qdrant(), "hash"))
+        .args(["serve", "--bind", "127.0.0.1:0", "--docs-dir", "manualz"])
+        .timeout(Duration::from_secs(30))
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(
+            predicate::str::contains("Cannot open the docs folder manualz")
+                .and(predicate::str::contains("Cannot reach Qdrant").not()),
+        );
 }
 
 // ---- a running server (Docker) ----
@@ -196,4 +218,29 @@ fn listening_on_every_interface_prints_a_warning() {
         stderr.contains("Warning: 0.0.0.0:") && stderr.contains("no login"),
         "got: {stderr}"
     );
+}
+
+// With --docs-dir the PDFs in it are served, by the name a source link uses, and nothing else.
+#[test]
+fn the_docs_folder_serves_its_pdfs_and_nothing_else() {
+    let docs = TempDir::new().unwrap();
+    std::fs::write(docs.path().join("pump manual.pdf"), "%PDF-pump").unwrap();
+    std::fs::write(docs.path().join(".env"), "AZURE_OPENAI_API_KEY=secret").unwrap();
+    let server = start_with(
+        "127.0.0.1:0",
+        &["--docs-dir", docs.path().to_str().unwrap()],
+    );
+
+    let pdf = get(server.addr, "/docs/pump%20manual.pdf");
+    assert!(pdf.starts_with("HTTP/1.0 200 OK"), "got: {pdf}");
+    assert!(
+        pdf.to_ascii_lowercase()
+            .contains("content-type: application/pdf"),
+        "got: {pdf}"
+    );
+    assert!(pdf.ends_with("\r\n\r\n%PDF-pump"), "got: {pdf}");
+
+    let env = get(server.addr, "/docs/.env");
+    assert!(env.starts_with("HTTP/1.0 404"), "got: {env}");
+    assert!(!env.contains("secret"), "got: {env}");
 }

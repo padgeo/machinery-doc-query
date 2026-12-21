@@ -7,6 +7,7 @@
 use askama::Template;
 use askama_web::WebTemplate;
 
+use super::docs::doc_href;
 use crate::{
     answer::{Answer, AnswerStep, Source},
     app::Asked,
@@ -79,6 +80,8 @@ pub struct SourceView {
     pub number: usize,
     pub file: String,
     pub page: usize,
+    /// The link that opens the PDF at the page, when the PDFs are served (`--docs-dir`).
+    pub href: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -86,10 +89,13 @@ pub struct PassageView {
     /// `manual.pdf, page 3, score 0.87`, as in the CLI.
     pub heading: String,
     pub text: String,
+    /// The link that opens the PDF at the page, when the PDFs are served (`--docs-dir`).
+    pub href: Option<String>,
 }
 
 impl AnswerView {
-    pub fn from_asked(asked: Asked) -> AnswerView {
+    /// `link`: whether the PDFs are served, so that the sources and passages can link to them.
+    pub fn from_asked(asked: Asked, link: bool) -> AnswerView {
         match asked {
             Asked::Answer(Answer::Unable { reason }) => AnswerView::Unable {
                 reason: reason.trim().to_owned(),
@@ -101,10 +107,17 @@ impl AnswerView {
             }) => AnswerView::Steps {
                 summary: summary.trim().to_owned(),
                 steps: steps.iter().map(step_view).collect(),
-                sources: sources.iter().zip(1..).map(source_view).collect(),
+                sources: sources
+                    .iter()
+                    .zip(1..)
+                    .map(|(source, number)| source_view(source, number, link))
+                    .collect(),
             },
             Asked::Passages { chunks, note } => AnswerView::Passages {
-                passages: chunks.iter().map(passage_view).collect(),
+                passages: chunks
+                    .iter()
+                    .map(|found| passage_view(found, link))
+                    .collect(),
                 note,
             },
         }
@@ -139,15 +152,17 @@ fn step_view(step: &AnswerStep) -> StepView {
     }
 }
 
-fn source_view((source, number): (&Source, usize)) -> SourceView {
+fn source_view(source: &Source, number: usize, link: bool) -> SourceView {
     SourceView {
         number,
         file: source.file.display().to_string(),
         page: source.page,
+        href: link.then(|| doc_href(&source.file, source.page)).flatten(),
     }
 }
 
-fn passage_view(found: &RetrievedChunk) -> PassageView {
+fn passage_view(found: &RetrievedChunk, link: bool) -> PassageView {
+    let chunk = &found.chunk;
     PassageView {
         heading: format!(
             "{}, page {}, score {:.2}",
@@ -155,7 +170,10 @@ fn passage_view(found: &RetrievedChunk) -> PassageView {
             found.chunk.page_number,
             found.score
         ),
-        text: found.chunk.text.trim().to_owned(),
+        text: chunk.text.trim().to_owned(),
+        href: link
+            .then(|| doc_href(&chunk.source_file, chunk.page_number))
+            .flatten(),
     }
 }
 
@@ -206,6 +224,11 @@ mod tests {
         }
     }
 
+    // The view when the PDFs are not served: no links.
+    fn unlinked(asked: Asked) -> AnswerView {
+        AnswerView::from_asked(asked, false)
+    }
+
     fn fragment(view: AnswerView) -> String {
         AnswerFragment { view }.render().unwrap()
     }
@@ -214,7 +237,7 @@ mod tests {
 
     #[test]
     fn a_procedure_keeps_its_steps_warnings_citations_and_numbered_sources() {
-        let view = AnswerView::from_asked(Asked::Answer(drain()));
+        let view = unlinked(Asked::Answer(drain()));
 
         assert_eq!(
             view,
@@ -237,11 +260,13 @@ mod tests {
                         number: 1,
                         file: "boiler.pdf".to_owned(),
                         page: 3,
+                        href: None,
                     },
                     SourceView {
                         number: 2,
                         file: "manuals/pump 2.pdf".to_owned(),
                         page: 7,
+                        href: None,
                     },
                 ],
             }
@@ -250,7 +275,7 @@ mod tests {
 
     #[test]
     fn unable_keeps_the_reason() {
-        let view = AnswerView::from_asked(Asked::Answer(Answer::Unable {
+        let view = unlinked(Asked::Answer(Answer::Unable {
             reason: " The passages do not cover the pump.\n".to_owned(),
         }));
         assert_eq!(
@@ -263,7 +288,7 @@ mod tests {
 
     #[test]
     fn passages_keep_their_order_and_get_the_cli_heading() {
-        let view = AnswerView::from_asked(Asked::Passages {
+        let view = unlinked(Asked::Passages {
             chunks: vec![
                 found("boiler.pdf", 3, "\nOpen the valve.\n", 0.876),
                 found("pump.pdf", 1, "Prime the pump.", 0.5),
@@ -277,10 +302,12 @@ mod tests {
                     PassageView {
                         heading: "boiler.pdf, page 3, score 0.88".to_owned(),
                         text: "Open the valve.".to_owned(),
+                        href: None,
                     },
                     PassageView {
                         heading: "pump.pdf, page 1, score 0.50".to_owned(),
                         text: "Prime the pump.".to_owned(),
+                        href: None,
                     },
                 ],
                 note: Some(HASH_NO_CHAT_NOTE),
@@ -305,11 +332,95 @@ mod tests {
         );
     }
 
+    // With the PDFs served, every source and passage links to its page.
+    #[test]
+    fn with_the_pdfs_served_sources_and_passages_get_links() {
+        let AnswerView::Steps { sources, .. } =
+            AnswerView::from_asked(Asked::Answer(drain()), true)
+        else {
+            panic!("expected the steps");
+        };
+        let hrefs: Vec<_> = sources
+            .iter()
+            .map(|source| source.href.as_deref())
+            .collect();
+        assert_eq!(
+            hrefs,
+            [
+                Some("/docs/boiler.pdf#page=3"),
+                Some("/docs/manuals/pump%202.pdf#page=7")
+            ]
+        );
+
+        let passages = AnswerView::from_asked(
+            Asked::Passages {
+                chunks: vec![found("pump manual.pdf", 4, "Prime it.", 0.5)],
+                note: None,
+            },
+            true,
+        );
+        let AnswerView::Passages { passages, .. } = passages else {
+            panic!("expected the passages");
+        };
+        assert_eq!(
+            passages[0].href.as_deref(),
+            Some("/docs/pump%20manual.pdf#page=4")
+        );
+    }
+
+    // A path that cannot be in the folder stays text, even with the PDFs served.
+    #[test]
+    fn a_source_outside_the_folder_gets_no_link() {
+        let answer = Answer::Steps {
+            summary: String::new(),
+            steps: vec![],
+            sources: vec![Source {
+                file: PathBuf::from("../secrets.pdf"),
+                page: 1,
+            }],
+        };
+        let AnswerView::Steps { sources, .. } = AnswerView::from_asked(Asked::Answer(answer), true)
+        else {
+            panic!("expected the steps");
+        };
+        assert_eq!(sources[0].href, None);
+    }
+
     // ---- the fragment ----
 
     #[test]
+    fn a_linked_source_opens_in_a_new_tab() {
+        let html = fragment(AnswerView::from_asked(Asked::Answer(drain()), true));
+        assert!(
+            html.contains(
+                r#"[1] <a href="/docs/boiler.pdf#page=3" target="_blank" rel="noopener">boiler.pdf, page 3</a>"#
+            ),
+            "got: {html}"
+        );
+
+        let html = fragment(AnswerView::from_asked(
+            Asked::Passages {
+                chunks: vec![found("boiler.pdf", 3, "Open the valve.", 0.9)],
+                note: None,
+            },
+            true,
+        ));
+        assert!(
+            html.contains(r#"<a href="/docs/boiler.pdf#page=3" target="_blank" rel="noopener">boiler.pdf, page 3, score 0.90</a>"#),
+            "got: {html}"
+        );
+    }
+
+    #[test]
+    fn without_the_pdfs_there_are_no_links() {
+        let html = fragment(unlinked(Asked::Answer(drain())));
+        assert!(!html.contains("<a "), "got: {html}");
+        assert!(html.contains("[1] boiler.pdf, page 3"), "got: {html}");
+    }
+
+    #[test]
     fn the_steps_fragment_puts_each_warning_under_its_step() {
-        let html = fragment(AnswerView::from_asked(Asked::Answer(drain())));
+        let html = fragment(unlinked(Asked::Answer(drain())));
 
         let summary = html.find("Drain the boiler.").expect("the summary");
         let first = html.find("Open the drain valve.").expect("step 1");
@@ -342,7 +453,7 @@ mod tests {
 
     #[test]
     fn the_passages_fragment_shows_the_note_then_the_passages_best_first() {
-        let html = fragment(AnswerView::from_asked(Asked::Passages {
+        let html = fragment(unlinked(Asked::Passages {
             chunks: vec![
                 found("boiler.pdf", 3, "Open the valve.", 0.9),
                 found("pump.pdf", 1, "Prime the pump.", 0.5),
@@ -392,11 +503,11 @@ mod tests {
             }],
         };
         let views = [
-            AnswerView::from_asked(Asked::Answer(answer)),
+            unlinked(Asked::Answer(answer)),
             AnswerView::Unable {
                 reason: TAG.to_owned(),
             },
-            AnswerView::from_asked(Asked::Passages {
+            unlinked(Asked::Passages {
                 chunks: vec![found(TAG, 1, TAG, 0.5)],
                 note: None,
             }),

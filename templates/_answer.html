@@ -18,7 +18,7 @@
   <h2>Sources</h2>
   <ul class="sources">
     {% for source in sources %}
-    <li>[{{ source.number }}] {{ source.file }}, page {{ source.page }}</li>
+    <li>[{{ source.number }}] {% if let Some(href) = source.href %}<a href="{{ href }}" target="_blank" rel="noopener">{{ source.file }}, page {{ source.page }}</a>{% else %}{{ source.file }}, page {{ source.page }}{% endif %}</li>
     {% endfor %}
   </ul>
   {% endif %}
@@ -34,7 +34,7 @@
   <ol>
     {% for passage in passages %}
     <li>
-      <div class="heading">{{ passage.heading }}</div>
+      <div class="heading">{% if let Some(href) = passage.href %}<a href="{{ href }}" target="_blank" rel="noopener">{{ passage.heading }}</a>{% else %}{{ passage.heading }}{% endif %}</div>
       <div class="text">{{ passage.text }}</div>
     </li>
     {% endfor %}

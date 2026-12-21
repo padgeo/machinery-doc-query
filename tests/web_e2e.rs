@@ -23,7 +23,7 @@ use machinery_doc_query::{
     cli::{ConnectionArgs, ProviderKind},
     config::AzureUse,
     vector_store::qdrant::QdrantStore,
-    web::{AppState, router},
+    web::{AppState, open_docs_dir, router},
 };
 use serde_json::json;
 use tower::ServiceExt;
@@ -93,7 +93,24 @@ async fn hash_state(collection: &str) -> Arc<AppState> {
     )
     .await
     .unwrap();
-    Arc::new(AppState { app })
+    Arc::new(AppState {
+        app,
+        docs_dir: None,
+    })
+}
+
+// The hash provider with the PDFs served from `docs_dir`.
+async fn hash_state_with_docs(collection: &str, docs_dir: &std::path::Path) -> Arc<AppState> {
+    let app = App::connect(
+        args(collection, ProviderKind::Hash, None),
+        AzureUse::Nothing,
+    )
+    .await
+    .unwrap();
+    Arc::new(AppState {
+        app,
+        docs_dir: Some(open_docs_dir(docs_dir).unwrap()),
+    })
 }
 
 async fn azure_state(collection: &str, azure: &MockServer) -> Arc<AppState> {
@@ -101,7 +118,10 @@ async fn azure_state(collection: &str, azure: &MockServer) -> Arc<AppState> {
     let app = App::connect(args, AzureUse::EmbeddingsAndChat)
         .await
         .unwrap();
-    Arc::new(AppState { app })
+    Arc::new(AppState {
+        app,
+        docs_dir: None,
+    })
 }
 
 // The ask form, sent by htmx: the status and the fragment.
@@ -192,6 +212,22 @@ async fn a_collection_that_was_never_ingested_says_to_run_ingest() {
         html.contains("does not exist. Run ingest first."),
         "got: {html}"
     );
+}
+
+// With the PDFs served, each passage links to its page, to open in a new tab.
+#[tokio::test]
+async fn with_a_docs_folder_each_passage_links_to_its_page() {
+    stored("web_hash_links").await;
+    let docs = tempfile::TempDir::new().unwrap();
+    let state = hash_state_with_docs("web_hash_links", docs.path()).await;
+
+    let (status, html) = ask(state, &[("question", TEXTS[1])]).await;
+
+    assert_eq!(status, StatusCode::OK);
+    for page in 1..=3 {
+        let link = format!(r#"<a href="/docs/manual.pdf#page={page}" target="_blank""#);
+        assert!(html.contains(&link), "no link to page {page}: {html}");
+    }
 }
 
 // ---- Azure: an answer ----

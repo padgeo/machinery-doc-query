@@ -91,6 +91,10 @@ enum Commands {
         /// address lets other machines in, and there is no login.
         #[arg(long, default_value = "127.0.0.1:3000")]
         bind: SocketAddr,
+        /// The folder that was ingested. Its PDFs are then served, and each source becomes a
+        /// link that opens the PDF at the cited page. Only PDF files are served.
+        #[arg(long)]
+        docs_dir: Option<PathBuf>,
         #[command(flatten)]
         connection: ConnectionArgs,
     },
@@ -203,7 +207,11 @@ pub async fn open_cli() -> Result<()> {
             retrieval_only,
         } => process_query(question, top_k, connection, retrieval_only).await,
         Commands::Doctor { connection } => process_doctor(connection).await,
-        Commands::Serve { bind, connection } => process_serve(bind, connection).await,
+        Commands::Serve {
+            bind,
+            docs_dir,
+            connection,
+        } => process_serve(bind, docs_dir, connection).await,
     }
 }
 
@@ -302,7 +310,15 @@ async fn process_doctor(connection: ConnectionArgs) -> Result<()> {
 /// Connects first, so a wrong setting or a stopped Qdrant fails the way `query` does, before
 /// anything listens. Then it prints the address it really got (with `--bind 127.0.0.1:0` the
 /// system picks the port) and answers until Ctrl-C.
-async fn process_serve(bind: SocketAddr, connection: ConnectionArgs) -> Result<()> {
+///
+/// A docs folder that cannot be opened is reported first, because it is a typo on the command
+/// line.
+async fn process_serve(
+    bind: SocketAddr,
+    docs_dir: Option<PathBuf>,
+    connection: ConnectionArgs,
+) -> Result<()> {
+    let docs_dir = docs_dir.as_deref().map(web::open_docs_dir).transpose()?;
     let azure = AzureUse::for_query(&connection.provider_kind, false);
     let app = App::connect(connection, azure).await?;
     if let Some(warning) = web::bind_warning(&bind) {
@@ -313,7 +329,10 @@ async fn process_serve(bind: SocketAddr, connection: ConnectionArgs) -> Result<(
         .with_context(|| format!("Cannot listen on {bind}"))?;
     let addr = listener.local_addr()?;
     println!("Listening on http://{addr}");
-    web::serve(listener, Arc::new(AppState { app }), ctrl_c())
+    if let Some(dir) = &docs_dir {
+        println!("Serving the PDFs in {}", dir.display());
+    }
+    web::serve(listener, Arc::new(AppState { app, docs_dir }), ctrl_c())
         .await
         .context("The web server stopped")?;
     Ok(())
@@ -515,6 +534,20 @@ mod tests {
             panic!("expected serve, got {:?}", cli.command);
         };
         assert_eq!(bind, expected.parse::<SocketAddr>().unwrap());
+    }
+
+    #[test]
+    fn serve_has_no_docs_folder_unless_one_is_given() {
+        let Commands::Serve { docs_dir, .. } = parse(&["serve"]).unwrap().command else {
+            panic!("expected serve");
+        };
+        assert_eq!(docs_dir, None);
+
+        let cli = parse(&["serve", "--docs-dir", "manuals"]).unwrap();
+        let Commands::Serve { docs_dir, .. } = cli.command else {
+            panic!("expected serve");
+        };
+        assert_eq!(docs_dir, Some(PathBuf::from("manuals")));
     }
 
     // A host name or a missing port is a usage error, before anything is connected.

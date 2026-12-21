@@ -4,9 +4,10 @@
 //!
 //! The server holds one `App`, connected at startup, and shares it between requests.
 
+mod docs;
 mod views;
 
-use std::{future::Future, io, net::SocketAddr, sync::Arc};
+use std::{future::Future, io, net::SocketAddr, path::PathBuf, sync::Arc};
 
 use axum::{
     Form, Router,
@@ -22,6 +23,7 @@ use serde::Deserialize;
 use tokio::net::TcpListener;
 
 use crate::app::App;
+pub use docs::{doc_href, open_docs_dir};
 use views::{AnswerFragment, AnswerView, AskPage};
 
 /// htmx 2.0.11, the minified release file. It is served by the binary itself, so the page works
@@ -31,16 +33,22 @@ pub const HTMX: &str = include_str!("../../assets/htmx.min.js");
 /// What every request can reach.
 pub struct AppState {
     pub app: App,
+    /// The ingested folder, from `--docs-dir` and checked by `open_docs_dir`. With it, the PDFs
+    /// are served and the sources are links; without it, the sources are plain text.
+    pub docs_dir: Option<PathBuf>,
 }
 
 /// Every route of the server.
 pub fn router(state: Arc<AppState>) -> Router {
-    Router::new()
+    let mut router = Router::new()
         .route("/", get(ask_page))
         .route("/ask", post(ask))
         .route("/health", get(health))
-        .route("/assets/htmx.min.js", get(htmx))
-        .with_state(state)
+        .route("/assets/htmx.min.js", get(htmx));
+    if let Some(dir) = &state.docs_dir {
+        router = router.nest(docs::DOCS_PREFIX, docs::docs_router(dir));
+    }
+    router.with_state(state)
 }
 
 /// Answers requests on `listener` until `shutdown` completes, then lets the requests that are
@@ -140,7 +148,10 @@ async fn ask(
             .ask(&request.question, request.top_k, request.retrieval_only)
             .await
         {
-            Ok(asked) => (StatusCode::OK, AnswerView::from_asked(asked)),
+            Ok(asked) => (
+                StatusCode::OK,
+                AnswerView::from_asked(asked, state.docs_dir.is_some()),
+            ),
             Err(err) => {
                 tracing::error!("Could not answer {:?}: {err:#}", request.question);
                 (
@@ -209,7 +220,10 @@ mod tests {
             max_attempts: 5,
         };
         let app = App::new(args, AzureUse::Nothing).expect("the hash provider needs no setting");
-        Arc::new(AppState { app })
+        Arc::new(AppState {
+            app,
+            docs_dir: None,
+        })
     }
 
     // The status, the content type and the body of one request.
@@ -417,6 +431,35 @@ mod tests {
             "got: {body}"
         );
         assert!(body.contains(r#"class="error""#), "got: {body}");
+    }
+
+    // ---- the PDFs ----
+
+    // Without --docs-dir nothing is served under /docs, not even a PDF in the working folder.
+    #[tokio::test]
+    async fn without_a_docs_folder_no_pdf_is_served() {
+        let (status, _, _) = send("GET", "/docs/boiler.pdf").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn with_a_docs_folder_its_pdfs_are_served() {
+        let folder = tempfile::TempDir::new().unwrap();
+        std::fs::write(folder.path().join("boiler.pdf"), "%PDF-boiler").unwrap();
+        let state = Arc::new(AppState {
+            app: Arc::into_inner(state()).unwrap().app,
+            docs_dir: Some(open_docs_dir(folder.path()).unwrap()),
+        });
+        let request = Request::builder()
+            .uri("/docs/boiler.pdf")
+            .body(Body::empty())
+            .unwrap();
+
+        let response = router(state).oneshot(request).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&bytes[..], b"%PDF-boiler");
     }
 
     #[rstest]
