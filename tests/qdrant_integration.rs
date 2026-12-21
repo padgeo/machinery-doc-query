@@ -340,8 +340,7 @@ async fn searching_a_missing_collection_is_an_error() {
     let err = store
         .search("no_such_collection", vec![1.0, 0.0, 0.0, 0.0], 3)
         .await
-        .err()
-        .expect("searching a missing collection fails");
+        .expect_err("searching a missing collection fails");
 
     assert!(
         matches!(err, QdrantStoreError::QdrantProcessError(_)),
@@ -360,8 +359,7 @@ async fn a_query_vector_of_the_wrong_size_is_an_error() {
     let err = store
         .search("wrong_query_size", vec![1.0, 0.0, 0.0], 3)
         .await
-        .err()
-        .expect("a vector of the wrong size is refused");
+        .expect_err("a vector of the wrong size is refused");
 
     assert!(
         matches!(err, QdrantStoreError::QdrantProcessError(_)),
@@ -515,8 +513,7 @@ async fn querying_a_collection_that_was_never_ingested_says_to_ingest_and_create
         3,
     )
     .await
-    .err()
-    .expect("a missing collection is an error");
+    .expect_err("a missing collection is an error");
 
     let message = err.to_string();
     assert!(
@@ -550,8 +547,7 @@ async fn querying_with_a_provider_of_another_size_names_both_sizes() {
         3,
     )
     .await
-    .err()
-    .expect("a provider of another size is refused");
+    .expect_err("a provider of another size is refused");
 
     let message = err.to_string();
     assert!(
@@ -574,8 +570,7 @@ async fn a_missing_collection_is_reported_even_when_the_provider_is_down() {
         3,
     )
     .await
-    .err()
-    .expect("a missing collection is an error");
+    .expect_err("a missing collection is an error");
 
     assert!(err.to_string().contains("does not exist"), "got {err:#}");
 }
@@ -598,8 +593,7 @@ async fn a_failing_provider_is_reported_with_its_reason_once_the_collection_chec
         3,
     )
     .await
-    .err()
-    .expect("a failing provider is an error");
+    .expect_err("a failing provider is an error");
 
     let chain = format!("{err:#}");
     assert!(

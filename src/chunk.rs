@@ -18,6 +18,7 @@ pub enum RetrievedChunkError {
     InvalidNumber { field: &'static str, value: i64 },
 }
 
+#[derive(Debug, Clone, PartialEq)]
 pub struct Chunk {
     pub source_file: PathBuf, // relative
     pub page_number: usize,   // 1-indexed
@@ -40,6 +41,7 @@ impl Default for ChunkOptions {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
 pub struct RetrievedChunk {
     pub chunk: Chunk,
     pub score: f32,
@@ -395,8 +397,7 @@ mod tests {
             .collect();
 
         let err = RetrievedChunk::try_from(point(&fields))
-            .err()
-            .expect("a point with a missing field should be refused");
+            .expect_err("a point with a missing field should be refused");
 
         assert_eq!(err, RetrievedChunkError::MissingField(missing));
     }
@@ -409,8 +410,7 @@ mod tests {
         let fields = payload_with(field, Value::from(-1_i64));
 
         let err = RetrievedChunk::try_from(point(&fields))
-            .err()
-            .expect("a negative number should be refused");
+            .expect_err("a negative number should be refused");
 
         assert_eq!(err, RetrievedChunkError::InvalidNumber { field, value: -1 });
     }
@@ -428,8 +428,7 @@ mod tests {
         let fields = payload_with(field, wrong);
 
         let err = RetrievedChunk::try_from(point(&fields))
-            .err()
-            .expect("a value of the wrong type should be refused");
+            .expect_err("a value of the wrong type should be refused");
 
         assert_eq!(err, RetrievedChunkError::MissingField(field));
     }

@@ -1,26 +1,14 @@
 use crate::{
-    ai::{
-        azure_chat::AzureChatProvider,
-        azure_provider::{AzureOpenAiProvider, DEFAULT_REQUEST_TIMEOUT},
-        hash_provider::HashProvider,
-        provider::{ChatProvider, Provider},
-        retry::RetryPolicy,
-    },
-    chunk::{ChunkOptions, RetrievedChunk},
-    config::{AppConfig, AzureUse, problems},
-    doctor::{self, Check, Report},
+    ai::{azure_provider::DEFAULT_REQUEST_TIMEOUT, provider::Provider, retry::RetryPolicy},
+    app::{self, App, Asked, DEFAULT_BATCH_SIZE, build_provider, connect_to_qdrant},
+    chunk::ChunkOptions,
+    config::{AppConfig, AzureUse},
     ingest,
-    query::{answer_from_chunks, run},
     render::{render_answer, render_chunks},
-    vector_store::qdrant::QdrantStore,
 };
 use anyhow::{Context, Error, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum, value_parser};
 use std::{fmt::Display, path::PathBuf};
-
-const DEFAULT_BATCH_SIZE: u16 = 96;
-const HASH_CHAT_ERR_MSG: &str =
-    "Note: the hash provider has no chat model, so the passages are shown instead of an answer.";
 
 #[derive(ValueEnum, Clone, Debug)]
 pub enum ProviderKind {
@@ -247,47 +235,6 @@ async fn process_ingest(
     Ok(())
 }
 
-fn build_provider(
-    provider_kind: &ProviderKind,
-    app_config: &AppConfig,
-    batch_size: u16,
-) -> Provider {
-    match provider_kind {
-        ProviderKind::Azure => Provider::Azure(Box::new(
-            AzureOpenAiProvider::new(
-                &app_config.azure_openai_endpoint,
-                &app_config.azure_openai_api_key,
-                &app_config.azure_openai_api_version,
-                app_config.azure_openai_embedding_deployment.clone(),
-                app_config.embedding_dimensions,
-                batch_size,
-            )
-            .with_request_timeout(app_config.request_timeout)
-            .with_retry_policy(RetryPolicy {
-                max_attempts: app_config.max_attempts,
-                ..Default::default()
-            }),
-        )),
-        ProviderKind::Hash => Provider::Hash(HashProvider {
-            dimensions: app_config.embedding_dimensions,
-        }),
-    }
-}
-
-fn build_chat_provider(app_config: &AppConfig) -> AzureChatProvider {
-    AzureChatProvider::new(
-        &app_config.azure_openai_endpoint,
-        &app_config.azure_openai_api_key,
-        &app_config.azure_openai_api_version,
-        app_config.azure_openai_chat_deployment.clone(),
-    )
-    .with_request_timeout(app_config.request_timeout)
-    .with_retry_policy(RetryPolicy {
-        max_attempts: app_config.max_attempts,
-        ..Default::default()
-    })
-}
-
 async fn process_query(
     question: String,
     top_k: u16,
@@ -295,16 +242,10 @@ async fn process_query(
     retrieval_only: bool,
 ) -> Result<()> {
     let provider_kind = connection.provider_kind.clone();
-    let app_config = AppConfig::new(
-        connection,
-        AzureUse::for_query(&provider_kind, retrieval_only),
-    )?;
-    let store = connect_to_qdrant(&app_config).await?;
-    let provider = build_provider(&provider_kind, &app_config, DEFAULT_BATCH_SIZE);
-    let collection = &app_config.qdrant_collection;
-    let chunks = run(&question, &store, collection, &provider, top_k as u64).await?;
-    let chat = build_chat_provider(&app_config);
-    let output = query_output(&question, &chunks, &provider_kind, retrieval_only, &chat).await?;
+    let azure = AzureUse::for_query(&provider_kind, retrieval_only);
+    let app = App::connect(connection, azure).await?;
+    let asked = app.ask(&question, u64::from(top_k), retrieval_only).await?;
+    let output = render_asked(&asked, &provider_kind);
     if let Some(note) = output.stderr {
         eprintln!("{}", note);
     }
@@ -321,77 +262,24 @@ struct QueryOutput {
     stderr: Option<String>,
 }
 
-/// Decides what a query prints, once its passages are retrieved.
-///
-/// The model is asked, and its answer is the output, unless it cannot be or was not asked
-/// for: the hash provider has no chat model (a note on stderr says so), and
-/// `--retrieval-only` asks for the passages. The passages are printed the way the query
-/// command did before there was a model: a header naming the provider, then the results.
-async fn query_output<C: ChatProvider>(
-    question: &str,
-    chunks: &[RetrievedChunk],
-    provider_kind: &ProviderKind,
-    retrieval_only: bool,
-    chat: &C,
-) -> Result<QueryOutput> {
-    match (retrieval_only, provider_kind) {
-        (true, _) => Ok(QueryOutput {
-            stdout: format!("Provider: {}\n{}", provider_kind, render_chunks(chunks)),
+/// What a query prints for an `Asked`: the answer, or a header naming the provider and the
+/// passages, the way the query command prints them today. A note goes to stderr, so that stdout
+/// is the answer, or the passages, alone.
+fn render_asked(asked: &Asked, provider_kind: &ProviderKind) -> QueryOutput {
+    match asked {
+        Asked::Answer(answer) => QueryOutput {
+            stdout: render_answer(answer),
             stderr: None,
-        }),
-        (false, ProviderKind::Azure) => {
-            let reply = answer_from_chunks(question, chunks, chat).await?;
-            let render = render_answer(&reply);
-            Ok(QueryOutput {
-                stdout: render,
-                stderr: None,
-            })
-        }
-        (false, ProviderKind::Hash) => Ok(QueryOutput {
-            stdout: format!("Provider: hash\n{}", render_chunks(chunks)),
-            stderr: Some(HASH_CHAT_ERR_MSG.to_owned()),
-        }),
+        },
+        Asked::Passages { chunks, note } => QueryOutput {
+            stdout: format!("Provider: {provider_kind}\n{}", render_chunks(chunks)),
+            stderr: note.map(str::to_owned),
+        },
     }
 }
 
 async fn process_doctor(connection: ConnectionArgs) -> Result<()> {
-    let provider_kind = connection.provider_kind.clone();
-    let found = problems(&connection, AzureUse::for_doctor(&provider_kind));
-    let plan = doctor::plan(&found, &provider_kind);
-    let mut checks = doctor::check_settings(&found, &provider_kind);
-
-    // The problems are reported above, so the config must not stop at the first one: only the
-    // Qdrant URL can stop it now. A missing Azure setting stays an empty string, and the plan
-    // has skipped the checks that would use it.
-    let config = AppConfig::new(connection, AzureUse::Nothing)
-        .ok()
-        .map(|mut config| {
-            // doctor asks once and does not wait long for an answer
-            config.request_timeout = doctor::azure_timeout(config.request_timeout);
-            config.max_attempts = 1;
-            config
-        });
-    checks.push(match config_for(plan.qdrant, config.as_ref()) {
-        Ok(config) => doctor::check_qdrant(config).await,
-        Err(reason) => Check::skipped("Qdrant", reason),
-    });
-    checks.push(match config_for(plan.embeddings, config.as_ref()) {
-        Ok(config) => {
-            let provider = build_provider(&provider_kind, config, DEFAULT_BATCH_SIZE);
-            doctor::check_embeddings(&provider, &config.azure_openai_embedding_deployment).await
-        }
-        Err(reason) => Check::skipped("Embeddings", reason),
-    });
-
-    checks.push(match config_for(plan.chat, config.as_ref()) {
-        Ok(config) => {
-            let chat = build_chat_provider(config);
-            doctor::check_chat(&chat, &config.azure_openai_chat_deployment).await
-        }
-        Err(reason) => Check::skipped("Chat", reason),
-    });
-
-    let report = Report { checks };
+    let report = app::doctor(connection).await;
     println!("{}", report.render());
     if report.failed() > 0 {
         bail!("{}", report.summary());
@@ -399,48 +287,15 @@ async fn process_doctor(connection: ConnectionArgs) -> Result<()> {
     Ok(())
 }
 
-fn config_for(step: doctor::Step, config: Option<&AppConfig>) -> Result<&AppConfig, &'static str> {
-    match (step, config) {
-        (doctor::Step::Run, Some(config)) => Ok(config),
-        (doctor::Step::Skip(reason), _) => Err(reason),
-        (doctor::Step::Run, None) => Err(doctor::FIX_THE_URL_FIRST),
-    }
-}
-
-// Connects to Qdrant and asks it to answer, so that a stopped container is reported
-// first, before anything is parsed, embedded or searched.
-async fn connect_to_qdrant(app_config: &AppConfig) -> Result<QdrantStore> {
-    let url = app_config.qdrant_url.as_str();
-    let store = QdrantStore::connect(url, app_config.qdrant_api_key.as_deref())?;
-    store
-        .health_check()
-        .await
-        .with_context(|| format!("Cannot reach Qdrant at {url}. Is Docker running?"))?;
-    Ok(store)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        ai::{
-            prompt::Prompt,
-            provider::{EmbeddingProvider, ProviderError},
-            schema::{SCHEMA_NAME, answer_schema},
-        },
         answer::{Answer, AnswerStep, Source},
-        chunk::Chunk,
+        chunk::{Chunk, RetrievedChunk},
     };
     use clap::{CommandFactory, error::ErrorKind};
     use rstest::rstest;
-    use serde_json::{Value, json};
-    use std::sync::Mutex;
-    use std::time::Duration;
-    use url::Url;
-    use wiremock::{
-        Mock, MockServer, ResponseTemplate,
-        matchers::{header, method, path, query_param},
-    };
 
     // Note: the connection flags also read real environment variables
     // (QDRANT_URL etc.), so these tests only assert on non-env arguments.
@@ -707,55 +562,6 @@ mod tests {
         }
     }
 
-    // The provider kind and config of a query for the given kind, made from flags (which
-    // beat the environment) the way the commands make theirs.
-    fn kind_and_config(provider_kind: &str) -> (ProviderKind, AppConfig) {
-        let cli = parse(&[
-            "query",
-            "a question",
-            "--provider-kind",
-            provider_kind,
-            "--endpoint",
-            "https://placeholder.openai.azure.com",
-            "--api-key",
-            "placeholder",
-            "--embedding-deployment",
-            "placeholder",
-            "--chat-deployment",
-            "placeholder",
-            "--embedding-dimensions",
-            "8",
-        ])
-        .unwrap();
-        let Commands::Query { connection, .. } = cli.command else {
-            panic!("expected the query command");
-        };
-        let kind = connection.provider_kind.clone();
-        (kind, AppConfig::try_from(connection).unwrap())
-    }
-
-    // Both commands get their provider from build_provider, and the vectors it makes have
-    // to be as long as the config says: that is the size the collection is created with.
-    #[test]
-    fn build_provider_makes_a_hash_provider_with_the_configured_dimensions() {
-        let (kind, config) = kind_and_config("hash");
-
-        let provider = build_provider(&kind, &config, DEFAULT_BATCH_SIZE);
-
-        assert!(matches!(provider, Provider::Hash(_)));
-        assert_eq!(provider.embedded_dimensions(), 8);
-    }
-
-    #[test]
-    fn build_provider_makes_an_azure_provider_with_the_configured_dimensions() {
-        let (kind, config) = kind_and_config("azure");
-
-        let provider = build_provider(&kind, &config, DEFAULT_BATCH_SIZE);
-
-        assert!(matches!(provider, Provider::Azure(_)));
-        assert_eq!(provider.embedded_dimensions(), 8);
-    }
-
     // ---- --retrieval-only ----
 
     #[test]
@@ -837,56 +643,6 @@ mod tests {
 
     // ---- what a query prints ----
 
-    // A chat model that gives the one reply it was prepared with and counts how often it
-    // was asked. A second question gets NoAnswer.
-    struct StubChat {
-        reply: Mutex<Option<Result<String, ProviderError>>>,
-        asked: Mutex<usize>,
-    }
-
-    impl StubChat {
-        fn times_asked(&self) -> usize {
-            *self.asked.lock().unwrap()
-        }
-    }
-
-    impl ChatProvider for StubChat {
-        async fn complete(
-            &self,
-            _prompt: &Prompt,
-            _schema_name: &str,
-            _schema: &Value,
-        ) -> Result<String, ProviderError> {
-            *self.asked.lock().unwrap() += 1;
-            self.reply
-                .lock()
-                .unwrap()
-                .take()
-                .unwrap_or(Err(ProviderError::NoAnswer))
-        }
-    }
-
-    fn replies_with(raw: &str) -> StubChat {
-        StubChat {
-            reply: Mutex::new(Some(Ok(raw.to_owned()))),
-            asked: Mutex::new(0),
-        }
-    }
-
-    fn fails_with(error: ProviderError) -> StubChat {
-        StubChat {
-            reply: Mutex::new(Some(Err(error))),
-            asked: Mutex::new(0),
-        }
-    }
-
-    // A model that must not be asked: if it is, its failure ends the test.
-    fn not_to_be_asked() -> StubChat {
-        fails_with(ProviderError::RequestFailed(
-            "the model was asked".to_string(),
-        ))
-    }
-
     fn passage(file: &str, page: usize, text: &str) -> RetrievedChunk {
         RetrievedChunk {
             chunk: Chunk {
@@ -897,20 +653,6 @@ mod tests {
             },
             score: 0.5,
         }
-    }
-
-    // The reply of a model that follows the schema: one step, cited to passage 1.
-    fn one_step_reply() -> String {
-        json!({
-            "summary": "Drain the boiler.",
-            "unable_to_answer": false,
-            "steps": [{
-                "instruction": "Open the valve.",
-                "warnings": ["WARNING: hot."],
-                "source_indices": [1],
-            }],
-        })
-        .to_string()
     }
 
     // The answer that reply makes when passage 1 is a.pdf page 1.
@@ -927,175 +669,6 @@ mod tests {
                 page: 1,
             }],
         }
-    }
-
-    // With a chat model, what is printed is the answer and nothing but the answer.
-    #[tokio::test]
-    async fn the_answer_is_what_a_query_prints_when_the_model_can_be_asked() {
-        let chunks = vec![passage("a.pdf", 1, "Open the valve.")];
-        let chat = replies_with(&one_step_reply());
-
-        let output = query_output(
-            "how do I drain the boiler?",
-            &chunks,
-            &ProviderKind::Azure,
-            false,
-            &chat,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(
-            output,
-            QueryOutput {
-                stdout: render_answer(&one_step_answer()),
-                stderr: None,
-            }
-        );
-        assert_eq!(chat.times_asked(), 1);
-    }
-
-    // --retrieval-only prints the passages the way query did before there was a model, and
-    // the model is not asked: that would cost a request nobody wants.
-    #[tokio::test]
-    async fn retrieval_only_prints_the_passages_without_asking_the_model() {
-        let chunks = vec![passage("a.pdf", 1, "Open the valve.")];
-        let chat = not_to_be_asked();
-
-        let output = query_output("question", &chunks, &ProviderKind::Azure, true, &chat)
-            .await
-            .unwrap();
-
-        assert_eq!(
-            output,
-            QueryOutput {
-                stdout: format!("Provider: azure\n{}", render_chunks(&chunks)),
-                stderr: None,
-            }
-        );
-        assert_eq!(chat.times_asked(), 0);
-    }
-
-    // The hash provider only makes vectors, so there is no model to ask. The passages are
-    // printed as with --retrieval-only, and a line on stderr says why there is no answer.
-    // It is on stderr so that stdout stays the passages alone.
-    #[tokio::test]
-    async fn the_hash_provider_prints_the_passages_and_a_note_on_stderr() {
-        let chunks = vec![passage("a.pdf", 1, "Open the valve.")];
-        let chat = not_to_be_asked();
-
-        let output = query_output("question", &chunks, &ProviderKind::Hash, false, &chat)
-            .await
-            .unwrap();
-
-        assert_eq!(
-            output.stdout,
-            format!("Provider: hash\n{}", render_chunks(&chunks))
-        );
-        let note = output.stderr.expect("a note on stderr");
-        assert!(note.contains("hash"), "got: {note:?}");
-        assert!(
-            !note.trim().is_empty() && !note.trim().contains('\n'),
-            "got: {note:?}"
-        );
-        assert_eq!(chat.times_asked(), 0);
-    }
-
-    // Asking for the passages is explanation enough.
-    #[tokio::test]
-    async fn retrieval_only_with_the_hash_provider_needs_no_note() {
-        let chunks = vec![passage("a.pdf", 1, "Open the valve.")];
-        let chat = not_to_be_asked();
-
-        let output = query_output("question", &chunks, &ProviderKind::Hash, true, &chat)
-            .await
-            .unwrap();
-
-        assert_eq!(
-            output,
-            QueryOutput {
-                stdout: format!("Provider: hash\n{}", render_chunks(&chunks)),
-                stderr: None,
-            }
-        );
-        assert_eq!(chat.times_asked(), 0);
-    }
-
-    // Saying that it cannot answer is an answer: it is printed, and the command succeeds.
-    #[tokio::test]
-    async fn a_model_that_cannot_answer_is_printed_as_the_output() {
-        let chunks = vec![passage("a.pdf", 1, "Open the valve.")];
-        let reply = json!({
-            "summary": "The passages do not cover the pump.",
-            "unable_to_answer": true,
-            "steps": [],
-        })
-        .to_string();
-
-        let output = query_output(
-            "question",
-            &chunks,
-            &ProviderKind::Azure,
-            false,
-            &replies_with(&reply),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(
-            output,
-            QueryOutput {
-                stdout: "Unable to answer: The passages do not cover the pump.".to_string(),
-                stderr: None,
-            }
-        );
-    }
-
-    // A failed request is the command's error, so nothing is printed on stdout and the exit
-    // code and stderr tell what happened.
-    #[tokio::test]
-    async fn a_failed_request_is_an_error_and_not_an_output() {
-        let chunks = vec![passage("a.pdf", 1, "Open the valve.")];
-        let chat = fails_with(ProviderError::Refused(
-            "I cannot help with that.".to_string(),
-        ));
-
-        let err = query_output("question", &chunks, &ProviderKind::Azure, false, &chat)
-            .await
-            .unwrap_err();
-
-        let chain = format!("{err:#}");
-        assert!(chain.contains("I cannot help with that."), "got {chain}");
-    }
-
-    // Nothing found is a normal result. With a model it says that it cannot answer, and the
-    // model is not asked about nothing.
-    #[tokio::test]
-    async fn with_no_passages_the_answer_says_it_cannot_answer_and_the_model_is_not_asked() {
-        let chat = not_to_be_asked();
-
-        let output = query_output("question", &[], &ProviderKind::Azure, false, &chat)
-            .await
-            .unwrap();
-
-        assert!(
-            output.stdout.starts_with("Unable to answer: "),
-            "got: {}",
-            output.stdout
-        );
-        assert_eq!(output.stderr, None);
-        assert_eq!(chat.times_asked(), 0);
-    }
-
-    #[tokio::test]
-    async fn with_no_passages_the_passages_output_is_the_usual_sentence() {
-        let chat = not_to_be_asked();
-
-        let output = query_output("question", &[], &ProviderKind::Hash, true, &chat)
-            .await
-            .unwrap();
-
-        assert_eq!(output.stdout, "Provider: hash\nNo matching passages found.");
     }
 
     // ---- embedding request settings ----
@@ -1160,150 +733,6 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ValueValidation);
     }
 
-    // ---- build_provider ----
-
-    fn app_config(endpoint: &str) -> AppConfig {
-        AppConfig {
-            azure_openai_endpoint: endpoint.to_string(),
-            azure_openai_api_key: "test-key".to_string(),
-            azure_openai_api_version: "2024-08-01-preview".to_string(),
-            azure_openai_embedding_deployment: "emb-prod".to_string(),
-            azure_openai_chat_deployment: "chat-prod".to_string(),
-            qdrant_url: Url::parse("http://localhost:6334").unwrap(),
-            qdrant_api_key: None,
-            qdrant_collection: "machinery_docs".to_string(),
-            embedding_dimensions: 8,
-            request_timeout: DEFAULT_REQUEST_TIMEOUT,
-            max_attempts: 5,
-        }
-    }
-
-    #[test]
-    fn build_provider_picks_the_provider_that_was_asked_for() {
-        let config = app_config("https://my-resource.openai.azure.com");
-
-        let hash = build_provider(&ProviderKind::Hash, &config, 10);
-        let azure = build_provider(&ProviderKind::Azure, &config, 10);
-
-        assert!(matches!(hash, Provider::Hash(_)));
-        assert!(matches!(azure, Provider::Azure(_)));
-    }
-
-    // The settings have to get from the config into the provider. A server that never
-    // answers, a 150 ms timeout and 2 attempts: exactly 2 requests, then "timed out".
-    #[tokio::test]
-    async fn build_provider_gives_the_azure_provider_the_configured_timeout_and_attempts() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
-            .mount(&server)
-            .await;
-        let config = AppConfig {
-            request_timeout: Duration::from_millis(150),
-            max_attempts: 2,
-            ..app_config(&server.uri())
-        };
-        let provider = build_provider(&ProviderKind::Azure, &config, 10);
-
-        let err = provider.embed(&["some text"]).await.unwrap_err();
-
-        assert!(err.to_string().contains("timed out"), "got: {err}");
-        assert_eq!(server.received_requests().await.unwrap().len(), 2);
-    }
-
-    #[tokio::test]
-    async fn build_provider_sends_the_configured_key_version_and_embedding_deployment() {
-        let server = MockServer::start().await;
-        let embedding = vec![0.0_f32; 8];
-        Mock::given(method("POST"))
-            .and(path("/openai/deployments/emb-prod/embeddings"))
-            .and(query_param("api-version", "2024-08-01-preview"))
-            .and(header("api-key", "test-key"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "object": "list", "model": "text-embedding-3-small",
-                "data": [{"object": "embedding", "index": 0, "embedding": embedding}],
-                "usage": {"prompt_tokens": 1, "total_tokens": 1}
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let provider = build_provider(&ProviderKind::Azure, &app_config(&server.uri()), 10);
-
-        let vectors = provider.embed(&["some text"]).await.unwrap();
-
-        assert_eq!(vectors.len(), 1);
-    }
-
-    // ---- build_chat_provider ----
-
-    // A chat completion with every field the client insists on.
-    fn chat_completion(content: &str) -> Value {
-        json!({
-            "id": "chatcmpl-test",
-            "object": "chat.completion",
-            "created": 1_700_000_000_u32,
-            "model": "gpt-4o-2024-08-06",
-            "choices": [{
-                "index": 0,
-                "message": {"role": "assistant", "content": content},
-                "finish_reason": "stop"
-            }],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
-        })
-    }
-
-    async fn ask(provider: &AzureChatProvider) -> Result<String, ProviderError> {
-        let prompt = Prompt {
-            system: "rules",
-            user: "question".to_string(),
-        };
-        provider
-            .complete(&prompt, SCHEMA_NAME, &answer_schema())
-            .await
-    }
-
-    // The key, the version and the chat deployment have to get from the config into the request.
-    // The config also names an embedding deployment, and the request must not go there.
-    #[tokio::test]
-    async fn build_chat_provider_sends_the_configured_key_version_and_chat_deployment() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/openai/deployments/chat-prod/chat/completions"))
-            .and(query_param("api-version", "2024-08-01-preview"))
-            .and(header("api-key", "test-key"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion("{}")))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let provider = build_chat_provider(&app_config(&server.uri()));
-
-        let reply = ask(&provider).await.unwrap();
-
-        assert_eq!(reply, "{}");
-    }
-
-    // The settings have to get from the config into the provider. A server that never answers, a
-    // 150 ms timeout and 2 attempts: exactly 2 requests, then "timed out".
-    #[tokio::test]
-    async fn build_chat_provider_gives_the_provider_the_configured_timeout_and_attempts() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
-            .mount(&server)
-            .await;
-        let config = AppConfig {
-            request_timeout: Duration::from_millis(150),
-            max_attempts: 2,
-            ..app_config(&server.uri())
-        };
-        let provider = build_chat_provider(&config);
-
-        let err = ask(&provider).await.unwrap_err();
-
-        assert!(err.to_string().contains("timed out"), "got: {err}");
-        assert_eq!(server.received_requests().await.unwrap().len(), 2);
-    }
-
     // ---- the advice of a config error ----
 
     // A config error says which flag to pass. A flag that does not exist (--api_key for
@@ -1347,5 +776,97 @@ mod tests {
                 "{command} has no --{flag}"
             );
         }
+    }
+
+    // ---- render_asked ----
+
+    #[test]
+    fn an_answer_is_printed_as_render_answer_prints_it() {
+        let output = render_asked(&Asked::Answer(one_step_answer()), &ProviderKind::Azure);
+
+        assert_eq!(
+            output,
+            QueryOutput {
+                stdout: render_answer(&one_step_answer()),
+                stderr: None,
+            }
+        );
+    }
+
+    #[test]
+    fn an_answer_that_cannot_answer_is_one_line() {
+        let asked = Asked::Answer(Answer::Unable {
+            reason: "The passages do not cover the pump.".to_string(),
+        });
+
+        let output = render_asked(&asked, &ProviderKind::Azure);
+
+        assert_eq!(
+            output,
+            QueryOutput {
+                stdout: "Unable to answer: The passages do not cover the pump.".to_string(),
+                stderr: None,
+            }
+        );
+    }
+
+    // The header names the provider that found the passages.
+    #[rstest]
+    #[case::azure(ProviderKind::Azure, "Provider: azure\n")]
+    #[case::hash(ProviderKind::Hash, "Provider: hash\n")]
+    fn the_passages_are_printed_under_a_header_that_names_the_provider(
+        #[case] provider_kind: ProviderKind,
+        #[case] header: &str,
+    ) {
+        let chunks = vec![
+            passage("a.pdf", 1, "Open the valve."),
+            passage("b.pdf", 7, "Close the valve."),
+        ];
+        let asked = Asked::Passages {
+            chunks: chunks.clone(),
+            note: None,
+        };
+
+        let output = render_asked(&asked, &provider_kind);
+
+        assert_eq!(
+            output,
+            QueryOutput {
+                stdout: format!("{header}{}", render_chunks(&chunks)),
+                stderr: None,
+            }
+        );
+    }
+
+    // The note goes to stderr as it is, so stdout stays the passages alone.
+    #[test]
+    fn the_note_goes_to_stderr() {
+        let chunks = vec![passage("a.pdf", 1, "Open the valve.")];
+        let asked = Asked::Passages {
+            chunks: chunks.clone(),
+            note: Some("Note: a note."),
+        };
+
+        let output = render_asked(&asked, &ProviderKind::Hash);
+
+        assert_eq!(
+            output,
+            QueryOutput {
+                stdout: format!("Provider: hash\n{}", render_chunks(&chunks)),
+                stderr: Some("Note: a note.".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn no_passages_print_the_usual_sentence() {
+        let asked = Asked::Passages {
+            chunks: vec![],
+            note: None,
+        };
+
+        let output = render_asked(&asked, &ProviderKind::Hash);
+
+        assert_eq!(output.stdout, "Provider: hash\nNo matching passages found.");
     }
 }
