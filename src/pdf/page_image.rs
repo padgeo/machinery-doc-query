@@ -5,13 +5,15 @@ use hayro::hayro_syntax::{LoadPdfError, Pdf};
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
 use image::{ExtendedColorType, ImageError, ImageFormat};
+use serde::Deserialize;
 
 /// The height follows from the page's shape, so an extremely tall page would
 /// otherwise need a huge image.
 const MAX_HEIGHT_PX: f32 = 5000.0;
 
 /// The only two sizes a page is drawn in, so a request cannot ask for a huge one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum PageImageSize {
     /// Shown beside a step.
     Thumbnail,
@@ -46,8 +48,8 @@ pub enum PageImageError {
 
 /// Draws one page as a lossless WebP. `page` counts from 1, like the cited pages.
 ///
-/// This is CPU-bound and works on files we did not write: call it from
-/// `spawn_blocking`, and limit how many run at once.
+/// This is CPU-bound, and a damaged file may keep it busy for long: call it on a thread of
+/// its own, and limit how many run at once.
 pub fn page_as_webp(
     pdf: Vec<u8>,
     page: usize,

@@ -5,6 +5,7 @@
 //! The server holds one `App`, connected at startup, and shares it between requests.
 
 mod docs;
+mod page_images;
 mod upload;
 mod views;
 
@@ -37,7 +38,7 @@ pub const HTMX: &str = include_str!("../../assets/htmx.min.js");
 pub struct AppState {
     pub app: App,
     /// The ingested folder, from `--docs-dir` and checked by `open_docs_dir`. With it, the PDFs
-    /// are served and the sources are links; without it, the sources are plain text.
+    /// and images of their pages are served and the sources are links; without it, the sources are plain text.
     pub docs_dir: Option<PathBuf>,
     /// How long a question may take before the page gives up on it: `--web-timeout-secs`.
     pub ask_timeout: Duration,
@@ -79,6 +80,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/assets/htmx.min.js", get(htmx));
     if let Some(dir) = &state.docs_dir {
         router = router.nest(docs::DOCS_PREFIX, docs::docs_router(dir));
+        router = router.nest(
+            page_images::PAGE_IMAGES_PREFIX,
+            page_images::page_images_router(dir),
+        );
     }
     // One log line per request when it ends, with the method, the path, the status and how
     // long it took, at level INFO: shown with RUST_LOG=info, hidden by default. Form bodies, and
@@ -636,6 +641,28 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&bytes[..], b"%PDF-boiler");
+    }
+
+    // The page images come and go with the PDFs.
+    #[tokio::test]
+    async fn page_images_are_served_only_with_a_docs_folder() {
+        let uri = "/page-images/boiler.pdf?page=1&size=thumbnail";
+        let (status, _, _) = send("GET", uri).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let pdfs = crate::pdf::gen_fixture_pdfs::TestPdfs::generate();
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::copy(
+            pdfs.path(crate::pdf::gen_fixture_pdfs::BOILER),
+            folder.path().join("boiler.pdf"),
+        )
+        .unwrap();
+        let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let response = router(state_with_docs(folder.path()))
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[rstest]

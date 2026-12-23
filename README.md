@@ -168,7 +168,7 @@ Then open <http://127.0.0.1:3000>. The answer shows the steps with each warning 
 | Option | What it does |
 |---|---|
 | `--bind ADDR:PORT` | Where to listen (default `127.0.0.1:3000`, this machine only). `127.0.0.1:0` picks a free port; the line `Listening on http://...` says which. |
-| `--docs-dir DIR` | The ingested folder. Its PDFs are served under `/docs/`, and only PDFs: a `.env` or other file in it stays private. Manuals added from the page are saved here too; without `--docs-dir` the **Add manuals** page only says how to turn it on. A folder that does not exist stops `serve` at startup. |
+| `--docs-dir DIR` | The ingested folder. Its PDFs are served under `/docs/`, and images of their pages under `/page-images/`. Nothing but PDFs is read: a `.env` or other file in it stays private. Manuals added from the page are saved here too; without `--docs-dir` the **Add manuals** page only says how to turn it on. A folder that does not exist stops `serve` at startup. |
 | `--web-timeout-secs N` | How long a question may take before the page stops it and says so (default 90). A slow model would otherwise keep the page waiting through every retry. |
 
 - **There is no login.** Anyone who can open the page can ask questions, and with Azure every question costs tokens. Keep the default address, or put the server behind a reverse proxy with a login. `serve` prints a warning when `--bind` lets other machines in, such as `0.0.0.0:3000`.
