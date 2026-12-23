@@ -63,7 +63,9 @@ Then open <http://127.0.0.1:3000>. The answer shows the steps with each warning 
 *An example answer about the two test manuals in `tests/fixtures/pdfs`. A local stand-in for Azure wrote it, as in the tests, so you can see the layout; your answers come from your own chat deployment.*
 
 <details>
-<summary>The passages only, and the status page</summary>
+<summary>Adding manuals, the passages only, and the status page</summary>
+
+![The Add manuals page after an upload: "Added 2 manuals" with their names, and a warning that a scanned PDF had no text and was not added](docs/images/web-upload.png)
 
 ![The ask page with Passages only ticked: the three passages found, best first, each with its file, page and score as a link](docs/images/web-passages.png)
 
