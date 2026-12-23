@@ -31,6 +31,8 @@ askama = "0.16.1"
 askama_web = { version = "0.16.0", features = ["axum-0.8"] }
 tempfile = "3.27.0"
 tower-http = { version = "0.7.1", features = ["fs", "trace"] }
+hayro = "0.10"
+image = { version = "0.25", default-features = false, features = ["webp"] }
 
 [dev-dependencies]
 wiremock = "0.6.5"
