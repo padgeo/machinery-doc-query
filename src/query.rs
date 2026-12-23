@@ -508,7 +508,8 @@ mod tests {
     // the files and pages of those passages. Here the model cites passage 2, then 3 and 1.
     #[tokio::test]
     async fn the_sources_of_a_procedure_are_the_chunks_that_were_sent() {
-        let chunks = three_passages();
+        let mut chunks = three_passages();
+        chunks[1].chunk.text.push_str("\nWARNING: hot.");
         let reply = procedure(json!([
             step("Open the valve.", &["WARNING: hot."], &[2]),
             step("Close it.", &[], &[3, 1]),

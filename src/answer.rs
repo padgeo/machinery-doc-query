@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use crate::{
     ai::schema::StructuredAnswer,
     chunk::RetrievedChunk,
-    warnings::{carries, find_whole_warnings},
+    warnings::{carries, find_whole_warnings, stands_in},
 };
 
 /// A page of a document that an answer cites.
@@ -42,6 +42,16 @@ pub struct CitedAnswerStep {
     answer_step: AnswerStep,
     cited: Vec<usize>,
 }
+
+/// Put after a text the reader has to compare with the manual. It is one of two:
+///
+/// - a warning the model wrote that does not stand in the passages it was given. It stays,
+///   because it may be a real one in other words;
+/// - an instruction or a warning, also one the program added, that names a step by its number
+///   (`names_a_step_number`). The number is the manual's, and the answer has numbers of its own.
+///
+/// A text that is both gets it once.
+pub const CHECK_THE_MANUAL: &str = "[check the manual]";
 
 const FALLBACK_REASON: &str = "No reason given.";
 const NO_STEPS_REASON: &str = "No steps given.";
@@ -109,8 +119,26 @@ pub fn check_citations(answer: StructuredAnswer, passages: &[RetrievedChunk]) ->
             cited: positions,
         });
     }
+    // How many warnings the model wrote: the ones added after them are the manual's own.
+    let written: Vec<usize> = cited_steps
+        .iter()
+        .map(|step| step.answer_step.warnings.len())
+        .collect();
     // The citations are settled, so the warnings of the cited passages can be checked.
     add_missing_warnings(&mut cited_steps, passages);
+    // Marked last, because `carries` has to see the warnings as the model wrote them.
+    let texts: Vec<&str> = passages.iter().map(|p| p.chunk.text.as_str()).collect();
+    for (CitedAnswerStep { answer_step, .. }, written) in cited_steps.iter_mut().zip(written) {
+        if names_a_step_number(&answer_step.instruction) {
+            mark(&mut answer_step.instruction);
+        }
+        for (position, warning) in answer_step.warnings.iter_mut().enumerate() {
+            let made_up = position < written && !stands_in(warning, &texts);
+            if made_up || names_a_step_number(warning) {
+                mark(warning);
+            }
+        }
+    }
     Answer::Steps {
         summary: answer.summary,
         steps: cited_steps
@@ -119,6 +147,34 @@ pub fn check_citations(answer: StructuredAnswer, passages: &[RetrievedChunk]) ->
             .collect(),
         sources,
     }
+}
+
+/// Tells the reader to compare `text` with the manual: see `CHECK_THE_MANUAL`.
+fn mark(text: &mut String) {
+    *text = format!("{} {CHECK_THE_MANUAL}", text.trim_end());
+}
+
+/// Whether `text` points at a step by its number, as "Repeat steps 4-6" does: the word "step" or
+/// "steps", in any case, then a space or a line break, then a number. It cannot tell whether the
+/// number is right, or whether it counts the steps of another chapter, so the answer is true for
+/// those too.
+///
+/// "Step 3:", "Step 3." and "Step 3)" at the start of the text are a label the model gave its own
+/// step, and not a reference. What comes after the label is looked at as usual.
+pub fn names_a_step_number(text: &str) -> bool {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    // Each word with the one after it. Brackets before them do not matter: "(steps 4-6)".
+    words.windows(2).enumerate().any(|(position, pair)| {
+        let word = pair[0].trim_start_matches(|c: char| !c.is_alphanumeric());
+        let number = pair[1].trim_start_matches(|c: char| !c.is_alphanumeric());
+        let is_step = ["step", "steps"]
+            .iter()
+            .any(|step| word.eq_ignore_ascii_case(step));
+        // "-6" for "4-6", ":" for the "3:" of a label. The same as `number` when it has no digits.
+        let after_the_digits = number.trim_start_matches(|c: char| c.is_ascii_digit());
+        let is_label = position == 0 && [":", ".", ")"].contains(&after_the_digits);
+        is_step && after_the_digits.len() < number.len() && !is_label
+    })
 }
 
 fn passage_for(number: i64, passages: &[RetrievedChunk]) -> Option<usize> {
@@ -406,8 +462,10 @@ mod tests {
             model_step("Two.", &["CAUTION: heavy."], &[0, 42]),
             model_step("Three.", &[], &[]),
         ];
+        let mut passages = three_passages();
+        passages[2].chunk.text = "Hot. Heavy.".to_string();
 
-        let (steps, _) = checked(steps, &three_passages());
+        let (steps, _) = checked(steps, &passages);
 
         assert_eq!(steps.len(), 3);
         assert_eq!(steps[0].sources, vec![1]);
@@ -428,8 +486,10 @@ mod tests {
             ),
             model_step("  Close it again.  ", &[], &[2]),
         ];
+        let mut passages = three_passages();
+        passages[2].chunk.text = "Keep < 2 bar & > 0.5 bar. Wear gloves.".to_string();
 
-        let (steps, _) = checked(steps, &three_passages());
+        let (steps, _) = checked(steps, &passages);
 
         assert_eq!(steps[0].instruction, "Open the valve to 30\u{b0}C.");
         assert_eq!(
@@ -589,7 +649,11 @@ mod tests {
     #[case::without_the_last_full_stop("WARNING: Scalding water")]
     #[case::with_more_text("WARNING: Scalding water. Wear gloves.")]
     fn a_copy_that_differs_a_little_is_still_a_copy(#[case] warning: &str) {
-        let passages = [passage_with("a.pdf", 1, "WARNING: Scalding water.")];
+        let passages = [passage_with(
+            "a.pdf",
+            1,
+            "WARNING: Scalding water.\n\nWear gloves.",
+        )];
         let steps = vec![model_step("Open the valve.", &[warning], &[1])];
 
         let (steps, _) = checked(steps, &passages);
@@ -598,7 +662,7 @@ mod tests {
     }
 
     // A paraphrase is not the wording of the manual, which is what the model was asked for. Both
-    // stay: what the model wrote, and then the warning of the manual.
+    // stay: what the model wrote, marked, and then the warning of the manual.
     #[test]
     fn a_paraphrase_does_not_count_so_the_warning_of_the_manual_is_added_after_it() {
         let passages = [passage_with("a.pdf", 1, "WARNING: Scalding water.")];
@@ -612,7 +676,10 @@ mod tests {
 
         assert_eq!(
             steps[0].warnings,
-            vec!["Be careful with the hot water.", "WARNING: Scalding water."]
+            vec![
+                "Be careful with the hot water. [check the manual]",
+                "WARNING: Scalding water."
+            ]
         );
     }
 
@@ -677,11 +744,14 @@ mod tests {
 
     #[test]
     fn added_warnings_follow_the_ones_the_model_gave_in_the_order_of_the_passage() {
-        let passages = [passage_with(
-            "a.pdf",
-            1,
-            "WARNING: One.\n1. Open the valve.\nCAUTION: Two.",
-        )];
+        let passages = [
+            passage_with(
+                "a.pdf",
+                1,
+                "WARNING: One.\n1. Open the valve.\nCAUTION: Two.",
+            ),
+            passage_with("b.pdf", 2, "DANGER: Its own."),
+        ];
         let steps = vec![model_step("Open the valve.", &["DANGER: Its own."], &[1])];
 
         let (steps, _) = checked(steps, &passages);
@@ -859,5 +929,254 @@ mod tests {
             assert_eq!(with.instruction, without.instruction);
             assert_eq!(with.sources, without.sources);
         }
+    }
+
+    // ---- warnings that are not in the manual ----
+
+    #[test]
+    fn a_warning_the_model_made_up_is_kept_and_marked() {
+        let passages = [passage_with("a.pdf", 1, "Open the valve.")];
+        let steps = vec![model_step(
+            "Open the valve.",
+            &["WARNING: The lid may explode."],
+            &[1],
+        )];
+
+        let (steps, _) = checked(steps, &passages);
+
+        assert_eq!(
+            steps[0].warnings,
+            vec!["WARNING: The lid may explode. [check the manual]"]
+        );
+    }
+
+    // The warning is there, so it is not added a second time, but what follows it is not.
+    #[test]
+    fn a_true_warning_with_something_made_up_after_it_is_marked_and_not_added_again() {
+        let passages = [passage_with("a.pdf", 1, "WARNING: Scalding water.")];
+        let steps = vec![model_step(
+            "Open the valve.",
+            &["WARNING: Scalding water. (Copied from the manual context.)"],
+            &[1],
+        )];
+
+        let (steps, _) = checked(steps, &passages);
+
+        assert_eq!(
+            steps[0].warnings,
+            vec!["WARNING: Scalding water. (Copied from the manual context.) [check the manual]"]
+        );
+    }
+
+    #[test]
+    fn only_the_made_up_warnings_of_the_steps_are_marked() {
+        let passages = [passage_with("a.pdf", 1, "WARNING: Hot.\n\nWear gloves.")];
+        let steps = vec![
+            model_step("One.", &["WARNING: Hot.", "DANGER: Lava."], &[1]),
+            model_step("Two.", &["DANGER: Sharks.", "Wear gloves."], &[1]),
+        ];
+
+        let (steps, _) = checked(steps, &passages);
+
+        assert_eq!(
+            steps[0].warnings,
+            vec!["WARNING: Hot.", "DANGER: Lava. [check the manual]"]
+        );
+        assert_eq!(
+            steps[1].warnings,
+            vec!["DANGER: Sharks. [check the manual]", "Wear gloves."]
+        );
+    }
+
+    // The mark says that the words are not in what was found, not that the step cites the wrong
+    // page, so every passage the model was given counts.
+    #[test]
+    fn a_warning_from_a_passage_the_step_does_not_cite_is_not_marked() {
+        let passages = [
+            passage_with("a.pdf", 1, "Open the valve."),
+            passage_with("b.pdf", 2, "WARNING: Hot."),
+        ];
+        let steps = vec![model_step("Open the valve.", &["WARNING: Hot."], &[1])];
+
+        let (steps, _) = checked(steps, &passages);
+
+        assert_eq!(steps[0].warnings, vec!["WARNING: Hot."]);
+    }
+
+    #[test]
+    fn a_made_up_warning_is_marked_in_a_step_without_a_source_too() {
+        let steps = vec![model_step("Do it.", &["DANGER: Lava."], &[])];
+
+        let (steps, _) = checked(steps, &three_passages());
+
+        assert_eq!(steps[0].warnings, vec!["DANGER: Lava. [check the manual]"]);
+    }
+
+    // The program adds this one itself, joined from two passages that each hold only a part.
+    #[test]
+    fn a_warning_the_program_adds_is_not_marked_as_made_up() {
+        let passages = [
+            passage_at(0, "1. Start the pump.\nWARNING: Keep the pressure below 5"),
+            passage_at(1, "the pressure below 5.5 bar.\n2. Stop the pump."),
+        ];
+        let steps = vec![model_step("Start the pump.", &[], &[1])];
+
+        let (steps, _) = checked(steps, &passages);
+
+        assert_eq!(
+            steps[0].warnings,
+            vec!["WARNING: Keep the pressure below 5.5 bar."]
+        );
+    }
+
+    // The pages leave blank warnings out. A mark would make one show up.
+    #[test]
+    fn a_blank_warning_is_not_marked() {
+        let steps = vec![model_step("Do it.", &["  "], &[1])];
+
+        let (steps, _) = checked(steps, &three_passages());
+
+        assert_eq!(steps[0].warnings, vec!["  "]);
+    }
+
+    // ---- step numbers of the manual ----
+
+    #[rstest]
+    #[case::a_range("Repeat steps 4-6 to empty the tank.")]
+    #[case::a_range_in_words("Repeat steps 5 to 7 until the tablet has dissolved.")]
+    #[case::one_step("To resume descaling, please start from step 3.")]
+    #[case::a_capital("Step 3 has to be finished first.")]
+    #[case::capitals("REPEAT STEPS 4-6.")]
+    #[case::a_line_break("Go back to step\n4.")]
+    #[case::two_digits("Go back to step 12.")]
+    #[case::in_brackets("Drain the tank (see step 2).")]
+    #[case::the_word_in_brackets("Do the last three (steps 4-6) again.")]
+    #[case::the_number_in_brackets("Go back to step (4).")]
+    #[case::another_chapter("Close the port as described in step 2 of the chapter Draining.")]
+    #[case::only_the_second_one("Finish this step, then go to step 4.")]
+    #[case::after_a_label("Step 8: Repeat steps 4-6.")]
+    fn a_text_that_points_at_a_step_by_number_is_seen(#[case] text: &str) {
+        assert!(names_a_step_number(text));
+    }
+
+    #[rstest]
+    #[case::no_step("Open the valve for 30 seconds.")]
+    #[case::a_step_without_a_number("Repeat the previous step.")]
+    #[case::the_number_first("Tighten the bolt in 4 steps.")]
+    #[case::a_ladder("Use a 2-step ladder.")]
+    #[case::a_number_further_on("Repeat this step after 5 minutes.")]
+    #[case::the_end_of_another_word("Clean the doorstep 2 times.")]
+    #[case::the_start_of_another_word("Set the stepper 3 to zero.")]
+    #[case::a_new_sentence("Repeat the last step. 5 minutes later, stop.")]
+    #[case::a_label_with_a_colon("Step 3: Open the valve.")]
+    #[case::a_label_with_a_full_stop("Step 3. Open the valve.")]
+    #[case::a_label_with_a_bracket("  step 12) Open the valve.")]
+    #[case::the_last_word("Do the next step")]
+    #[case::empty("")]
+    #[case::another_alphabet("Öffnen Sie das Ventil – Schritt für Schritt.")]
+    fn a_text_that_names_no_step_number_is_left_alone(#[case] text: &str) {
+        assert!(!names_a_step_number(text));
+    }
+
+    // The manual counts its steps and the answer counts its own, so a number that is copied can
+    // send the reader to the wrong step. A local model did that on 2026-12-23.
+    #[test]
+    fn an_instruction_that_names_a_step_number_is_marked_and_the_others_are_not() {
+        let steps = vec![
+            model_step("Press the 1-CUP button.", &[], &[1]),
+            model_step("Repeat steps 4-6 to empty the tank.", &[], &[2]),
+        ];
+
+        let (steps, sources) = checked(steps, &three_passages());
+
+        assert_eq!(steps[0].instruction, "Press the 1-CUP button.");
+        assert_eq!(
+            steps[1].instruction,
+            "Repeat steps 4-6 to empty the tank. [check the manual]"
+        );
+        assert_eq!(steps[1].sources, vec![2]);
+        assert_eq!(sources, vec![source("a.pdf", 1), source("b.pdf", 2)]);
+    }
+
+    // Word for word from the manual, and still the wrong number for this answer.
+    #[test]
+    fn a_true_warning_that_names_a_step_number_is_marked() {
+        let passages = [passage_with(
+            "a.pdf",
+            1,
+            "The machine turns off by itself. To go on, start from step 3.\n\nWear gloves.",
+        )];
+        let steps = vec![model_step(
+            "Wait.",
+            &["To go on, start from step 3.", "Wear gloves."],
+            &[1],
+        )];
+
+        let (steps, _) = checked(steps, &passages);
+
+        assert_eq!(steps[0].instruction, "Wait.");
+        assert_eq!(
+            steps[0].warnings,
+            vec![
+                "To go on, start from step 3. [check the manual]",
+                "Wear gloves."
+            ]
+        );
+    }
+
+    #[test]
+    fn a_warning_the_program_adds_is_marked_when_it_names_a_step_number() {
+        let passages = [passage_with("a.pdf", 1, "WARNING: Do step 2 first.")];
+        let steps = vec![model_step("Open the valve.", &[], &[1])];
+
+        let (steps, _) = checked(steps, &passages);
+
+        assert_eq!(
+            steps[0].warnings,
+            vec!["WARNING: Do step 2 first. [check the manual]"]
+        );
+    }
+
+    // The mark goes on last: a marked copy would not count as the warning of the manual, and that
+    // one would be added a second time.
+    #[test]
+    fn a_marked_warning_still_counts_as_carried() {
+        let passages = [passage_with("a.pdf", 1, "WARNING: Do step 2 first.")];
+        let steps = vec![model_step(
+            "Open the valve.",
+            &["WARNING: Do step 2 first."],
+            &[1],
+        )];
+
+        let (steps, _) = checked(steps, &passages);
+
+        assert_eq!(
+            steps[0].warnings,
+            vec!["WARNING: Do step 2 first. [check the manual]"]
+        );
+    }
+
+    #[test]
+    fn a_made_up_warning_with_a_step_number_is_marked_once() {
+        let steps = vec![model_step("Do it.", &["DANGER: Never do step 9."], &[1])];
+
+        let (steps, _) = checked(steps, &three_passages());
+
+        assert_eq!(
+            steps[0].warnings,
+            vec!["DANGER: Never do step 9. [check the manual]"]
+        );
+    }
+
+    #[test]
+    fn a_step_without_a_source_is_marked_too() {
+        let steps = vec![model_step("Go back to step 4.", &[], &[])];
+
+        let (steps, _) = checked(steps, &three_passages());
+
+        assert_eq!(
+            steps[0].instruction,
+            "Go back to step 4. [check the manual]"
+        );
     }
 }

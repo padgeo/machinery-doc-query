@@ -5,6 +5,8 @@
 
 // The words that start a warning in a manual.
 const WARNING_LABELS: [&str; 3] = ["WARNING", "CAUTION", "DANGER"];
+// The labels a model adds to a warning or changes. They do not count when it is compared.
+const LABELS: [&str; 5] = ["WARNING", "CAUTION", "DANGER", "NOTE", "NOTICE"];
 // The marks that start an item of a bulleted list.
 const BULLETS: [&str; 3] = ["-", "*", "•"];
 // A shared piece of text shorter than this can be chance, and not where two passages overlap.
@@ -162,6 +164,83 @@ pub fn find_whole_warnings(passage: &str, next: Option<&str>) -> Vec<String> {
         warnings.truncate(count);
     }
     warnings
+}
+
+/// Whether every sentence of `warning`, as the model wrote it, stands in one of `passages`, the
+/// texts the model was given. A warning that does not may be paraphrased or made up.
+///
+/// - A sentence ends at `.`, `!`, `?`, `;` or `:` before a space or the end of the text. In a
+///   passage a blank line, a list item and a warning label at the start of a line also begin a
+///   new one. A plain line break does not: a PDF breaks its lines anywhere.
+/// - The whole sentence has to match. Part of one can say the opposite: "Open the cover." out of
+///   "Do not open the cover."
+/// - Spacing and case are compared as in `words`. The label (WARNING, CAUTION, DANGER, NOTE or
+///   NOTICE) and the mark of a list item do not count, because models add and change them.
+/// - A passage can begin in the middle of a sentence. When its first letter is a small one, its
+///   first sentence is such a rest, and backs nothing.
+/// - A text with no sentence in it, such as a blank one, claims nothing, so the answer is true.
+pub fn stands_in(warning: &str, passages: &[&str]) -> bool {
+    let known: Vec<String> = passages
+        .iter()
+        .flat_map(|passage| {
+            let mut found = sentences(passage);
+            // A small letter first: the passage begins with the rest of a sentence.
+            let cut = passage
+                .chars()
+                .find(|c| c.is_alphabetic())
+                .is_some_and(char::is_lowercase);
+            if cut && !found.is_empty() {
+                found.remove(0);
+            }
+            found
+        })
+        .collect();
+    sentences(warning)
+        .iter()
+        .all(|sentence| known.contains(sentence))
+}
+
+/// The sentences of a text as `words` writes them, without labels, list marks and end marks.
+fn sentences(text: &str) -> Vec<String> {
+    // The parts that end where a paragraph, a list item or a warning begins.
+    let mut parts: Vec<String> = vec![String::new()];
+    for line in text.lines().map(str::trim) {
+        let item = starts_a_list_item(line);
+        if line.is_empty() || item || starts_a_warning(line) {
+            parts.push(String::new());
+        }
+        // "2. Open": the number would be a sentence of its own.
+        let line = match line.split_once(' ') {
+            Some((_, rest)) if item => rest,
+            _ => line,
+        };
+        if let Some(part) = parts.last_mut() {
+            part.push_str(line);
+            part.push(' ');
+        }
+    }
+
+    let mut sentences = Vec::new();
+    for part in parts {
+        let mut sentence: Vec<&str> = Vec::new();
+        for word in part.split_whitespace() {
+            let bare = word.trim_end_matches(['.', '!', '?', ';', ':']);
+            // Marks and labels only count inside a sentence.
+            let skipped = !bare.contains(char::is_alphanumeric)
+                || LABELS.iter().any(|label| bare.eq_ignore_ascii_case(label));
+            if !(sentence.is_empty() && skipped) {
+                sentence.push(bare);
+            }
+            if bare.len() < word.len() && !sentence.is_empty() {
+                sentences.push(words(&sentence.join(" ")));
+                sentence.clear();
+            }
+        }
+        if !sentence.is_empty() {
+            sentences.push(words(&sentence.join(" ")));
+        }
+    }
+    sentences
 }
 
 /// The words of a text, separated by single spaces and in lower case. A word with a capital
@@ -455,5 +534,138 @@ mod tests {
     #[case::nothing("")]
     fn a_step_does_not_carry_a_warning_it_changed_or_cut(#[case] warning: &str) {
         assert!(!carries(warning, FOUND));
+    }
+
+    // ---- a warning the model wrote is in the manual ----
+
+    const MANUAL: &str = "1. Remove the filter.\n\
+        WARNING\n\
+        Do not immerse the power cord in water or\n\
+        any other liquid.\n\
+        \n\
+        The water tank should never be removed or\n\
+        completely emptied during descaling.\n\
+        2. Keep the pressure below 5.5 bar. Wear gloves!\n\
+        \u{2012} Ensure that nothing falls into the sump.";
+
+    #[rstest]
+    #[case::word_for_word("WARNING Do not immerse the power cord in water or any other liquid.")]
+    #[case::a_colon_after_the_label(
+        "WARNING: Do not immerse the power cord in water or any other liquid."
+    )]
+    #[case::another_label("CAUTION: Do not immerse the power cord in water or any other liquid.")]
+    #[case::no_label("Do not immerse the power cord in water or any other liquid.")]
+    #[case::a_label_the_manual_does_not_have(
+        "WARNING: The water tank should never be removed or completely emptied during descaling."
+    )]
+    #[case::another_case_and_spacing("DANGER!  WEAR\n gloves")]
+    #[case::a_number_with_a_decimal_point("Keep the pressure below 5.5 bar.")]
+    #[case::a_list_item("NOTE: Ensure that nothing falls into the sump.")]
+    #[case::sentences_from_two_places("WARNING: Wear gloves. CAUTION: Remove the filter.")]
+    fn a_warning_copied_from_the_manual_stands_in_it(#[case] warning: &str) {
+        assert!(stands_in(warning, &[MANUAL]));
+    }
+
+    #[rstest]
+    #[case::made_up("WARNING: The lid may explode.")]
+    #[case::a_paraphrase("WARNING: Keep the power cord dry.")]
+    #[case::another_number("Keep the pressure below 55 bar.")]
+    #[case::cut_inside_a_number("Keep the pressure below 5.")]
+    #[case::the_opposite_by_leaving_out_the_start(
+        "WARNING: Immerse the power cord in water or any other liquid."
+    )]
+    #[case::cut_short("Do not immerse the power cord in water.")]
+    #[case::a_condition_added("Wear gloves when the unit is hot.")]
+    #[case::a_true_sentence_and_a_made_up_one("WARNING: Wear gloves. The lid may explode.")]
+    // What a local model wrote on 2026-12-23: a true warning, and then its own thoughts.
+    #[case::the_thoughts_of_the_model(
+        "WARNING: The water tank should never be removed or completely emptied during descaling. \
+         (Note: This step involves removing the tank for rinsing *after* descaling)."
+    )]
+    fn a_warning_that_is_not_in_the_manual_does_not_stand_in_it(#[case] warning: &str) {
+        assert!(!stands_in(warning, &[MANUAL]));
+    }
+
+    // Headings and labels often have no full stop, so what comes after them has to begin a
+    // sentence by itself. A question mark and a semicolon end one too.
+    #[rstest]
+    #[case::a_label_on_its_own_line("Before cleaning\nWARNING\nWear gloves.")]
+    #[case::a_blank_line("Before cleaning\n\nWear gloves.")]
+    #[case::a_bullet("Before cleaning\n- Wear gloves.")]
+    #[case::a_number("Before cleaning\n2. Wear gloves")]
+    #[case::a_number_with_a_bracket("Before cleaning\n2) Wear gloves.")]
+    #[case::a_question_mark("Is it hot? Wear gloves.")]
+    #[case::a_semicolon("Let it cool; wear gloves.")]
+    #[case::the_label_note("NOTE Wear gloves.")]
+    #[case::the_label_notice("NOTICE Wear gloves.")]
+    fn a_sentence_can_begin_after_any_of_these(#[case] passage: &str) {
+        assert!(stands_in("WARNING: Wear gloves.", &[passage]));
+    }
+
+    // The line breaks of a PDF say nothing about where a sentence begins.
+    #[test]
+    fn a_line_break_does_not_begin_a_sentence() {
+        assert!(!stands_in(
+            "WARNING: Open the cover.",
+            &["WARNING: Do not\nopen the cover."]
+        ));
+    }
+
+    // mW and MW differ a billion times, so the case inside a word counts, as it does in `carries`.
+    #[test]
+    fn a_unit_in_another_case_is_another_unit() {
+        assert!(!stands_in("Keep it below 5 MW.", &["Keep it below 5 mW."]));
+    }
+
+    #[test]
+    fn each_sentence_can_stand_in_another_passage() {
+        let passages = ["Wear gloves.", "The pipe is hot."];
+
+        assert!(stands_in(
+            "WARNING: Wear gloves. The pipe is hot.",
+            &passages
+        ));
+        assert!(!stands_in("WARNING: Wear gloves.", &passages[1..]));
+    }
+
+    // The passage was cut after "Do not", so what it begins with is not what the manual says.
+    #[test]
+    fn the_rest_of_a_sentence_at_the_start_of_a_passage_backs_nothing() {
+        let passages = [" open the cover. Wear gloves."];
+
+        assert!(!stands_in("WARNING: Open the cover.", &passages));
+        assert!(stands_in("WARNING: Wear gloves.", &passages));
+    }
+
+    // `find_warnings` joins the items of a list with their marks. A model may keep or drop them.
+    #[rstest]
+    #[case::with_the_marks("WARNING: Before starting: - Disconnect the power. - Drain the tank.")]
+    #[case::without_the_marks("WARNING: Before starting: Disconnect the power. Drain the tank.")]
+    fn a_warning_with_a_list_stands_in_the_manual(#[case] warning: &str) {
+        let passage = "WARNING: Before starting:\n- Disconnect the power.\n- Drain the tank.";
+
+        assert!(stands_in(warning, &[passage]));
+    }
+
+    #[rstest]
+    #[case::empty("")]
+    #[case::blank(" \n ")]
+    fn a_blank_warning_claims_nothing(#[case] warning: &str) {
+        assert!(stands_in(warning, &["Wear gloves."]));
+        assert!(stands_in(warning, &[]));
+    }
+
+    #[test]
+    fn with_no_passages_no_warning_is_backed() {
+        assert!(!stands_in("WARNING: Hot.", &[]));
+    }
+
+    #[rstest]
+    #[case::the_same("ACHTUNG: Heiße Oberfläche – nicht berühren.", true)]
+    #[case::another("ACHTUNG: Heiße Oberfläche – bitte berühren.", false)]
+    fn a_manual_in_another_alphabet_is_no_problem(#[case] warning: &str, #[case] expected: bool) {
+        let passage = "Ünit 3.\nACHTUNG: Heiße Oberfläche –\nnicht berühren.";
+
+        assert_eq!(stands_in(warning, &[passage]), expected);
     }
 }
