@@ -28,6 +28,7 @@ Sources:
 
 - **Steps and sources.** The numbers in brackets point at the `Sources:` list, which holds only the pages the answer cites, in the order they are first cited. `[no source]` marks a step the model could not back with a passage: check it against the manual before you follow it.
 - **Warnings stay with their step.** The model is asked to copy every WARNING, CAUTION and DANGER that applies to a step into that step, word for word. The program checks that it did: a warning that stands in a passage a step cites, and that no step citing that passage carries, is added to the first step that cites it, in the manual's own words.
+- **`[check the manual]`** comes after a text that you should compare with the cited page. It marks a warning whose sentences do not stand in the passages that were found, because the model may have reworded it or made it up. It also marks a step or a warning that names a step by its number, such as "Repeat steps 4-6": the number comes from the manual, and the steps of the answer have numbers of their own.
 - **Only the manuals are used.** The model sees the passages that were found (`--top-k`, 5 by default) and is told not to answer from anything else. When they do not cover the question, the answer is `Unable to answer: ...` with the reason, and the exit code is 0. When nothing was found at all, the model is not asked.
 - **Exit codes.** 0 for an answer or an `Unable to answer`. 1 for an error: Qdrant not reachable, a model that refuses, a request that fails, a reply that does not follow the schema. 2 for a usage error such as `--top-k 0`.
 
@@ -44,7 +45,8 @@ The chat deployment is set with `--chat-deployment` (`AZURE_OPENAI_CHAT_DEPLOYME
 ### Limits of the answers
 
 - The warning check finds a warning by its label at the start of a line: WARNING, CAUTION or DANGER, in capitals or followed by a colon. A label after a bullet or a number (`• WARNING:`), or in the middle of a line, is not seen, and neither are other labels such as NOTE.
-- A warning the model paraphrased counts as left out, so the manual's wording is added after it.
+- A warning the model paraphrased counts as left out, so the manual's wording is added after it, and the paraphrase is marked `[check the manual]`.
+- `[check the manual]` does not mean that a text is wrong. A correct step number is marked too, and so is a real warning that was found only in part. A step number written as a word ("steps four to six") is not seen.
 - A passage can end in the middle of a warning. The rest is taken from the passage that follows it, but only if that one was retrieved too; otherwise the warning is shown cut off. It can also stay cut off with a very small `--chunk-size`, or a `--chunk-overlap` of 1 to 15.
 - A model can cite the wrong passage. The program drops numbers that point at no passage (a step left with none is marked `[no source]`), but it cannot tell whether a number that points at a passage is the right one.
 

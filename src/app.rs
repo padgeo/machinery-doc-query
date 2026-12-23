@@ -391,7 +391,7 @@ mod tests {
 
     #[tokio::test]
     async fn with_a_chat_model_the_question_gets_its_answer() {
-        let chunks = vec![passage("a.pdf", 1, "Open the valve.")];
+        let chunks = vec![passage("a.pdf", 1, "Open the valve.\nWARNING: hot.")];
         let chat = replies_with(&one_step_reply());
 
         let asked = asked_from_chunks(
