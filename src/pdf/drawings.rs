@@ -14,11 +14,13 @@ use hayro::hayro_interpret::{
 use hayro::hayro_syntax::{LoadPdfError, Pdf, page::Page};
 use hayro::kurbo::{BezPath, PathEl, Rect, Shape};
 
+use super::figures::{ManualStep, manual_steps};
+
 /// A drawing is at least this wide and high, in points: about 18 mm.
 const MIN_SIDE: f64 = 50.0;
 
 /// A drawing has at least this many curves. Frames and table cells have none or a few.
-const MIN_CURVES: f64 = 40.0;
+pub(super) const MIN_CURVES: f64 = 40.0;
 
 /// Parts closer together than about this many points belong to the same drawing.
 const CELL: f64 = 5.0;
@@ -26,19 +28,29 @@ const CELL: f64 = 5.0;
 /// The most cells along one side, so that a huge page does not need a huge grid.
 const MAX_CELLS: f64 = 400.0;
 
+/// A page with a drawing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawnPage {
+    /// Counts from 1.
+    pub number: usize,
+    /// The numbered steps on it, to find the figure of one step.
+    pub steps: Vec<ManualStep>,
+}
+
 /// The pages among `pages` that have a drawing. They count from 1; a page the PDF does not
 /// have is left out.
 ///
-/// About a millisecond per page, but like drawing a page it can take long for a damaged file.
-pub fn pages_with_drawings(pdf: Vec<u8>, pages: &[usize]) -> Result<Vec<usize>, LoadPdfError> {
+/// A few milliseconds per page, but like drawing a page it can take long for a damaged file.
+pub fn pages_with_drawings(pdf: Vec<u8>, pages: &[usize]) -> Result<Vec<DrawnPage>, LoadPdfError> {
     let pdf = Pdf::new(pdf)?;
     Ok(pages
         .iter()
-        .copied()
-        .filter(|page| {
-            page.checked_sub(1)
-                .and_then(|index| pdf.pages().get(index))
-                .is_some_and(has_drawing)
+        .filter_map(|&number| {
+            let page = pdf.pages().get(number.checked_sub(1)?)?;
+            let steps = manual_steps(page);
+            // Small pieces that make one figure together are no drawing on their own.
+            let drawn = has_drawing(page) || steps.iter().any(|step| step.figure.is_some());
+            drawn.then_some(DrawnPage { number, steps })
         })
         .collect())
 }
@@ -56,7 +68,9 @@ fn has_drawing(page: &Page<'_>) -> bool {
     );
     let mut parts = Parts::default();
     interpret_page(page, &mut context, &mut parts);
-    any_cluster_is_a_drawing(&parts.0, page_area)
+    clusters(&parts.0, page_area).iter().any(|(area, curves)| {
+        area.width() >= MIN_SIDE && area.height() >= MIN_SIDE && *curves >= MIN_CURVES
+    })
 }
 
 /// Where the page has curves or an image, and how many curves: what `hayro` would draw,
@@ -66,14 +80,10 @@ struct Parts(Vec<(Rect, f64)>);
 
 impl<'a> Device<'a> for Parts {
     fn draw_path(&mut self, path: &BezPath, props: DrawProps<'a>, _: &DrawMode) {
-        let curves = path
-            .elements()
-            .iter()
-            .filter(|part| matches!(part, PathEl::CurveTo(..) | PathEl::QuadTo(..)))
-            .count();
-        if curves > 0 {
+        let curves = curves_in(path);
+        if curves > 0.0 {
             let area = props.transform.transform_rect_bbox(path.bounding_box());
-            self.0.push((area, curves as f64));
+            self.0.push((area, curves));
         }
     }
 
@@ -99,9 +109,16 @@ impl<'a> Device<'a> for Parts {
     fn pop_transparency_group(&mut self) {}
 }
 
-/// Marks the cells of a coarse grid that the parts cover, and looks at each group of
-/// neighbouring cells: is it large enough, and does it hold enough curves?
-fn any_cluster_is_a_drawing(parts: &[(Rect, f64)], page: Rect) -> bool {
+pub(super) fn curves_in(path: &BezPath) -> f64 {
+    path.elements()
+        .iter()
+        .filter(|part| matches!(part, PathEl::CurveTo(..) | PathEl::QuadTo(..)))
+        .count() as f64
+}
+
+/// Marks the cells of a coarse grid that the parts with curves cover. Each group of neighbouring
+/// cells is a cluster: its area, and how many curves it holds.
+pub(super) fn clusters(parts: &[(Rect, f64)], page: Rect) -> Vec<(Rect, f64)> {
     let cell = CELL.max(page.width().max(page.height()) / MAX_CELLS);
     let columns = (page.width() / cell) as usize + 1;
     let rows = (page.height() / cell) as usize + 1;
@@ -126,6 +143,7 @@ fn any_cluster_is_a_drawing(parts: &[(Rect, f64)], page: Rect) -> bool {
         }
     }
 
+    let mut clusters = Vec::new();
     for start in 0..grid.len() {
         if grid[start] == 0.0 {
             continue;
@@ -148,16 +166,12 @@ fn any_cluster_is_a_drawing(parts: &[(Rect, f64)], page: Rect) -> bool {
                 }
             }
         }
-        let side = |first: usize, last: usize| (last - first + 1) as f64 * cell;
+        let edge = |cells: usize| cells as f64 * cell;
+        let area = Rect::new(edge(left), edge(top), edge(right + 1), edge(bottom + 1));
         // The shares of one curve can add up to a hair less than one.
-        if side(left, right) >= MIN_SIDE
-            && side(top, bottom) >= MIN_SIDE
-            && curves + 0.001 >= MIN_CURVES
-        {
-            return true;
-        }
+        clusters.push((area, curves + 0.001));
     }
-    false
+    clusters
 }
 
 #[cfg(test)]
@@ -169,7 +183,9 @@ mod tests {
     use super::*;
 
     fn has_drawing(content: &str) -> bool {
-        pages_with_drawings(pdf_with_pages(&[content]), &[1]).unwrap() == [1]
+        !pages_with_drawings(pdf_with_pages(&[content]), &[1])
+            .unwrap()
+            .is_empty()
     }
 
     // An image of one grey pixel, `side` points wide and high.
@@ -211,7 +227,8 @@ mod tests {
         let drawing = curves(60, 100.0, 100.0, 80.0);
         let pdf = pdf_with_pages(&[&drawing, "", &drawing, &drawing]);
         let found = pages_with_drawings(pdf, &[0, 1, 2, 4, 5, usize::MAX]).unwrap();
-        assert_eq!(found, [1, 4]);
+        let numbers: Vec<usize> = found.iter().map(|page| page.number).collect();
+        assert_eq!(numbers, [1, 4]);
     }
 
     #[test]

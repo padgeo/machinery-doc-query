@@ -150,7 +150,8 @@ pub fn pdf_with_pages(contents: &[&str]) -> Vec<u8> {
     for content in contents {
         let stream = objects.len() + 2;
         objects.push(format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] /Contents {stream} 0 R >>"
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] /Contents {stream} 0 R \
+             /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> >>"
         ));
         objects.push(format!(
             "<< /Length {} >>\nstream\n{content}\nendstream",
@@ -170,6 +171,11 @@ pub fn pdf_with_pages(contents: &[&str]) -> Vec<u8> {
         objects.len() + 1
     );
     pdf.into_bytes()
+}
+
+/// One line of text, 10 points large, that starts at `x`, `y`.
+pub fn text(x: f64, y: f64, line: &str) -> String {
+    format!("BT /F1 10 Tf {x} {y} Td ({line}) Tj ET\n")
 }
 
 /// `count` curves side by side, together `side` points wide and high, with the lower left

@@ -36,7 +36,8 @@ src/
     mod.rs
     extract.rs              — wraps pdf-extract, PdfExtractionError
     drawings.rs             — pages_with_drawings: does a page have a drawing larger than an icon
-    page_image.rs           — page_as_webp: draws one page with hayro, in two sizes
+    figures.rs              — manual_steps: the numbered steps of a page and the figure below each; figure_box: where a figure is
+    page_image.rs           — page_as_webp: draws one page with hayro, in two sizes; figure_as_webp: only one figure of it
   vector_store/
     mod.rs
     qdrant.rs                — QdrantStore (connect / create-or-validate collection / upsert / search), deterministic point-ID derivation, QdrantStoreError
@@ -57,9 +58,10 @@ src/
   web/
     mod.rs                     — router (/, /ask, /upload, /status, /status/check, /health, /assets, /docs, /page-images), AppState, serve(), the ask time limit, request logs
     upload.rs                  — Add manuals: multipart upload into --docs-dir, saved_name (bare .pdf names), App::ingest, one upload at a time
+    step_figures.rs            — figures_of_steps: which numbered step of the manual an answer step was written from, and so its figure
     views.rs                   — what the pages show (AnswerView, ReportView) and the askama template structs
     docs.rs                    — --docs-dir: doc_href (per-segment percent-encoding), PDF-only ServeDir
-    page_images.rs             — /page-images/<file>?page=&size=: a page as an image, with a cache, a limit on pages drawn at once and a time limit; which cited pages get a thumbnail
+    page_images.rs             — /page-images/<file>?page=&size= or &figure=: a page, or one figure of it, as an image, with a cache, a limit on pages drawn at once and a time limit; which cited pages have a drawing
 templates/                      — askama: base.html, ask.html, _answer.html, status.html, _report.html, upload.html, _upload.html
 assets/htmx.min.js              — htmx 2.0.11, baked into the binary
 tests/

@@ -14,7 +14,7 @@
       {% if !step.drawings.is_empty() %}
       <div class="drawings">
         {% for drawing in step.drawings %}
-        <a href="{{ drawing.enlarged }}" target="_blank" rel="noopener" title="Open a large image of this page"><img src="{{ drawing.thumbnail }}" width="300" loading="lazy" alt="Drawing on page {{ drawing.page }} of {{ drawing.file }}"><span>{{ drawing.file }}, page {{ drawing.page }}</span></a>
+        <a href="{{ drawing.enlarged }}" target="_blank" rel="noopener" title="Open the whole page as a large image"><img src="{{ drawing.image }}" width="300" loading="lazy" alt="Drawing on page {{ drawing.page }} of {{ drawing.file }}"><span>{{ drawing.file }}, page {{ drawing.page }}</span></a>
         {% endfor %}
       </div>
       {% endif %}

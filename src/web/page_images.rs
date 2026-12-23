@@ -1,5 +1,5 @@
 //! Pages of the manuals as images: `/page-images/<file>?page=<page>&size=thumbnail`, or
-//! `size=enlarged`. Like `/docs`, this is only there with `serve --docs-dir <folder>`, and it
+//! `size=enlarged`. With `figure=<number>` instead of a size, only that figure of the page. Like `/docs`, this is only there with `serve --docs-dir <folder>`, and it
 //! only reads PDFs inside that folder.
 //!
 //! Drawing a page takes far more work than sending a file, and a damaged PDF can take very long,
@@ -8,7 +8,7 @@
 //! answer, reads the same files and is limited the same way.
 
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
     thread,
@@ -29,12 +29,13 @@ use tokio::{
     task::JoinSet,
 };
 
-use super::docs::url_path;
+use super::{docs::url_path, step_figures::DrawnSources};
 use crate::{
     answer::Source,
     pdf::{
-        drawings::pages_with_drawings,
-        page_image::{PageImageError, PageImageSize, page_as_webp},
+        drawings::{DrawnPage, pages_with_drawings},
+        figures::ManualStep,
+        page_image::{PageImageError, PageImageSize, figure_as_webp, page_as_webp},
     },
 };
 
@@ -65,6 +66,12 @@ pub fn page_image_href(file: &Path, page: usize, size: PageImageSize) -> Option<
     Some(format!("{path}?page={page}&size={size}"))
 }
 
+/// The link to the image of one figure of `page`, like `page_image_href`.
+pub fn figure_href(file: &Path, page: usize, figure: usize) -> Option<String> {
+    let path = url_path(PAGE_IMAGES_PREFIX, file)?;
+    Some(format!("{path}?page={page}&figure={figure}"))
+}
+
 /// The routes under `/page-images`.
 pub fn page_images_router<S: Clone + Send + Sync + 'static>(images: PageImages) -> Router<S> {
     Router::new()
@@ -82,17 +89,40 @@ pub struct PageImages {
     cache: Arc<Mutex<Cache>>,
 }
 
+/// What a link asks for: either a size or a figure.
 #[derive(Debug, Clone, Copy, Deserialize)]
+struct Asked {
+    page: usize,
+    size: Option<PageImageSize>,
+    figure: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Wanted {
     page: usize,
-    size: PageImageSize,
+    part: Part,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Part {
+    WholePage(PageImageSize),
+    Figure(usize),
 }
 
 async fn page_image(
     State(images): State<PageImages>,
     UrlPath(file): UrlPath<String>,
-    Query(wanted): Query<Wanted>,
+    Query(asked): Query<Asked>,
 ) -> Response {
+    let part = match (asked.size, asked.figure) {
+        (Some(size), None) => Part::WholePage(size),
+        (None, Some(figure)) => Part::Figure(figure),
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let wanted = Wanted {
+        page: asked.page,
+        part,
+    };
     let Some(path) = pdf_in(&images.dir, &file) else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -128,9 +158,9 @@ impl PageImages {
     }
 
     /// Which of `sources` cite a page with a drawing, by their number: from 1, as the steps
-    /// cite them. A file that is missing, broken or too slow to check has none, so this never
+    /// cite them. With the numbered steps on those pages, to find the figure of a step. A file that is missing, broken or too slow to check has none, so this never
     /// keeps an answer from being shown.
-    pub async fn with_drawings(&self, sources: &[Source]) -> HashSet<usize> {
+    pub async fn with_drawings(&self, sources: &[Source]) -> DrawnSources {
         // Each file is read once, however many of its pages are cited.
         let mut cited: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
         let path_of = |source: &Source| pdf_in(&self.dir, source.file.to_str()?);
@@ -145,7 +175,10 @@ impl PageImages {
             checks.spawn(async move {
                 let check = images.check(path.clone(), pages);
                 match tokio::time::timeout(images.check_time_limit, check).await {
-                    Ok(pages) => pages.into_iter().map(|page| (path.clone(), page)).collect(),
+                    Ok(pages) => pages
+                        .into_iter()
+                        .map(|page| ((path.clone(), page.number), page.steps))
+                        .collect(),
                     Err(_) => {
                         tracing::warn!("Gave up looking for drawings in {}", path.display());
                         Vec::new()
@@ -153,18 +186,18 @@ impl PageImages {
                 }
             });
         }
-        let drawings: HashSet<(PathBuf, usize)> =
+        let drawings: HashMap<(PathBuf, usize), Vec<ManualStep>> =
             checks.join_all().await.into_iter().flatten().collect();
         (1..)
             .zip(sources)
-            .filter(|(_, source)| {
-                path_of(source).is_some_and(|path| drawings.contains(&(path, source.page)))
+            .filter_map(|(number, source)| {
+                let steps = drawings.get(&(path_of(source)?, source.page))?;
+                Some((number, steps.clone()))
             })
-            .map(|(number, _)| number)
             .collect()
     }
 
-    async fn check(&self, path: PathBuf, pages: Vec<usize>) -> Vec<usize> {
+    async fn check(&self, path: PathBuf, pages: Vec<usize>) -> Vec<DrawnPage> {
         let Ok(permit) = self.permits.clone().acquire_owned().await else {
             return Vec::new();
         };
@@ -191,8 +224,7 @@ impl PageImages {
             path,
             modified: metadata.modified().ok(),
             len: metadata.len(),
-            page: wanted.page,
-            size: wanted.size,
+            wanted,
         };
         if let Some(webp) = lock(&self.cache).get(&key) {
             return Ok(webp);
@@ -250,25 +282,30 @@ fn draw(key: &Key) -> Result<Bytes, StatusCode> {
     let failed = |status, err: anyhow::Error| {
         tracing::warn!(
             "Could not draw page {} of {}: {err:#}",
-            key.page,
+            key.wanted.page,
             key.path.display()
         );
         status
     };
     let pdf = std::fs::read(&key.path)
         .map_err(|err| failed(StatusCode::INTERNAL_SERVER_ERROR, err.into()))?;
-    page_as_webp(pdf, key.page, key.size)
-        .map(Bytes::from)
-        .map_err(|err| {
-            let status = match err {
-                PageImageError::NoSuchPage(_) => StatusCode::NOT_FOUND,
-                PageImageError::UnreadablePdf(_) | PageImageError::UnusablePageSize { .. } => {
-                    StatusCode::UNPROCESSABLE_ENTITY
-                }
-                PageImageError::Encode(_) => StatusCode::INTERNAL_SERVER_ERROR,
-            };
-            failed(status, err.into())
-        })
+    let Wanted { page, part } = key.wanted;
+    let drawn = match part {
+        Part::WholePage(size) => page_as_webp(pdf, page, size),
+        Part::Figure(figure) => figure_as_webp(pdf, page, figure),
+    };
+    drawn.map(Bytes::from).map_err(|err| {
+        let status = match err {
+            PageImageError::NoSuchPage(_) | PageImageError::NoSuchFigure { .. } => {
+                StatusCode::NOT_FOUND
+            }
+            PageImageError::UnreadablePdf(_) | PageImageError::UnusablePageSize { .. } => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
+            PageImageError::Encode(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        failed(status, err.into())
+    })
 }
 
 /// What an image was drawn from. The time and length of the file are part of it, so a manual
@@ -278,8 +315,7 @@ struct Key {
     path: PathBuf,
     modified: Option<SystemTime>,
     len: u64,
-    page: usize,
-    size: PageImageSize,
+    wanted: Wanted,
 }
 
 /// The images used last, up to `max_bytes` together. The one used longest ago is first.
@@ -336,7 +372,7 @@ mod tests {
     use tempfile::TempDir;
     use tower::ServiceExt;
 
-    use crate::pdf::gen_fixture_pdfs::{BOILER, PUMP, TestPdfs, curves, pdf_with_pages};
+    use crate::pdf::gen_fixture_pdfs::{BOILER, PUMP, TestPdfs, curves, pdf_with_pages, text};
 
     use super::*;
 
@@ -449,6 +485,12 @@ mod tests {
     #[case::a_broken_pdf("broken.pdf?page=1&size=thumbnail", StatusCode::UNPROCESSABLE_ENTITY)]
     #[case::no_page("boiler.pdf?size=thumbnail", StatusCode::BAD_REQUEST)]
     #[case::no_size("boiler.pdf?page=1", StatusCode::BAD_REQUEST)]
+    #[case::a_figure_it_does_not_have("boiler.pdf?page=1&figure=1", StatusCode::NOT_FOUND)]
+    #[case::figure_zero("boiler.pdf?page=1&figure=0", StatusCode::NOT_FOUND)]
+    #[case::a_figure_and_a_size(
+        "boiler.pdf?page=1&figure=1&size=thumbnail",
+        StatusCode::BAD_REQUEST
+    )]
     #[case::a_negative_page("boiler.pdf?page=-1&size=thumbnail", StatusCode::BAD_REQUEST)]
     #[case::a_size_of_your_own("boiler.pdf?page=1&size=9999", StatusCode::BAD_REQUEST)]
     #[tokio::test]
@@ -470,7 +512,7 @@ mod tests {
             // Drawn without the short limit, which a slow machine could miss.
             let wanted = Wanted {
                 page: 1,
-                size: PageImageSize::Thumbnail,
+                part: Part::WholePage(PageImageSize::Thumbnail),
             };
             docs.images
                 .get(docs.images.dir.join("boiler.pdf"), wanted)
@@ -558,7 +600,7 @@ mod tests {
         ];
         assert_eq!(
             docs.images.with_drawings(&sources).await,
-            HashSet::from([3])
+            HashMap::from([(3, vec![])])
         );
         assert!(docs.images.with_drawings(&[]).await.is_empty());
     }
@@ -607,14 +649,36 @@ mod tests {
         assert_eq!(outside, None);
     }
 
+    // Page 1 has a step with a figure under it.
+    #[tokio::test]
+    async fn a_figure_is_found_with_its_step_and_served() {
+        let docs = Docs::new();
+        let page = text(50.0, 500.0, "1. Open the valve.") + &curves(60, 100.0, 380.0, 100.0);
+        fs::write(docs.images.dir.join("figure.pdf"), pdf_with_pages(&[&page])).unwrap();
+
+        let found = docs.images.with_drawings(&[source("figure.pdf", 1)]).await;
+        let step = ManualStep {
+            text: "Open the valve.".to_owned(),
+            figure: Some(1),
+        };
+        assert_eq!(found, HashMap::from([(1, vec![step])]));
+
+        let href = figure_href(Path::new("figure.pdf"), 1, 1).unwrap();
+        let (status, content_type, _) = docs.get(&href).await;
+        assert_eq!(status, StatusCode::OK, "{href}");
+        assert_eq!(content_type.as_deref(), Some("image/webp"));
+    }
+
     #[test]
     fn a_full_cache_drops_the_image_used_longest_ago() {
         let key = |page| Key {
             path: "boiler.pdf".into(),
             modified: None,
             len: 1,
-            page,
-            size: PageImageSize::Thumbnail,
+            wanted: Wanted {
+                page,
+                part: Part::WholePage(PageImageSize::Thumbnail),
+            },
         };
         let webp = Bytes::from_static(&[0; 10]);
         let mut cache = Cache::new(25);

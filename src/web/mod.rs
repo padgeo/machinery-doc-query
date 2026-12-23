@@ -6,13 +6,11 @@
 
 mod docs;
 mod page_images;
+mod step_figures;
 mod upload;
 mod views;
 
-use std::{
-    collections::HashSet, future::Future, io, net::SocketAddr, path::PathBuf, sync::Arc,
-    time::Duration,
-};
+use std::{future::Future, io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{
     Form, Router,
@@ -35,6 +33,7 @@ use crate::{
 };
 pub use docs::{doc_href, open_docs_dir};
 use page_images::PageImages;
+use step_figures::DrawnSources;
 use views::{AnswerFragment, AnswerView, AskPage, ReportFragment, ReportView, StatusPage};
 
 /// htmx 2.0.11, the minified release file. It is served by the binary itself, so the page works
@@ -259,13 +258,13 @@ async fn ask(
     }
 }
 
-/// The numbers of the sources whose page has a drawing. None without `--docs-dir`.
-async fn drawings_in(state: &AppState, asked: &Asked) -> HashSet<usize> {
+/// The sources whose page has a drawing. None without `--docs-dir`.
+async fn drawings_in(state: &AppState, asked: &Asked) -> DrawnSources {
     match (&state.page_images, asked) {
         (Some(images), Asked::Answer(Answer::Steps { sources, .. })) => {
             images.with_drawings(sources).await
         }
-        _ => HashSet::new(),
+        _ => DrawnSources::new(),
     }
 }
 
@@ -709,7 +708,7 @@ mod tests {
         });
 
         let found = drawings_in(&state_with_docs(folder.path()), &asked).await;
-        assert_eq!(found, HashSet::from([1]));
+        assert_eq!(found, DrawnSources::from([(1, vec![])]));
         assert!(drawings_in(&state(), &asked).await.is_empty());
     }
 

@@ -1,15 +1,25 @@
 use std::io::Cursor;
 
-use hayro::hayro_interpret::InterpreterSettings;
+use hayro::hayro_interpret::{InterpreterSettings, util::TransformExt};
+use hayro::hayro_syntax::page::Page;
 use hayro::hayro_syntax::{LoadPdfError, Pdf};
-use hayro::vello_cpu::color::palette::css::WHITE;
-use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
+use hayro::kurbo::{Affine, Rect};
+use hayro::vello_cpu::{
+    Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit, color::palette::css::WHITE,
+};
+use hayro::{PixmapSettings, RenderCache, RenderSettings, render, render_into};
 use image::{ExtendedColorType, ImageError, ImageFormat};
 use serde::Deserialize;
+
+use super::figures::figure_box;
 
 /// The height follows from the page's shape, so an extremely tall page would
 /// otherwise need a huge image.
 const MAX_HEIGHT_PX: f32 = 5000.0;
+
+/// The largest a figure is drawn: twice as wide as it is shown, so that small labels are sharp.
+const FIGURE_WIDTH_PX: f64 = 600.0;
+const FIGURE_HEIGHT_PX: f64 = 900.0;
 
 /// The only two sizes a page is drawn in, so a request cannot ask for a huge one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
@@ -36,6 +46,8 @@ pub enum PageImageError {
     UnreadablePdf(#[source] LoadPdfError),
     #[error("the pdf has no page {0}")]
     NoSuchPage(usize),
+    #[error("page {page} has no figure {figure}")]
+    NoSuchFigure { page: usize, figure: usize },
     #[error("page {page} has a size that cannot be drawn: {width} x {height} points")]
     UnusablePageSize {
         page: usize,
@@ -56,10 +68,7 @@ pub fn page_as_webp(
     size: PageImageSize,
 ) -> Result<Vec<u8>, PageImageError> {
     let pdf = Pdf::new(pdf).map_err(PageImageError::UnreadablePdf)?;
-    let pdf_page = page
-        .checked_sub(1)
-        .and_then(|index| pdf.pages().get(index))
-        .ok_or(PageImageError::NoSuchPage(page))?;
+    let pdf_page = page_of(&pdf, page)?;
 
     let (width, height) = pdf_page.render_dimensions();
     // hayro rounds down: without the small extra the image can be 1 px too narrow.
@@ -85,6 +94,55 @@ pub fn page_as_webp(
         },
     );
 
+    as_webp(&pixmap)
+}
+
+/// Draws one figure of a page as a lossless WebP: `figure` as `ManualStep` numbers them. Like
+/// `page_as_webp`, this is work for a thread of its own.
+pub fn figure_as_webp(pdf: Vec<u8>, page: usize, figure: usize) -> Result<Vec<u8>, PageImageError> {
+    let pdf = Pdf::new(pdf).map_err(PageImageError::UnreadablePdf)?;
+    let pdf_page = page_of(&pdf, page)?;
+    let area = figure_box(pdf_page, figure).ok_or(PageImageError::NoSuchFigure { page, figure })?;
+    as_webp(&draw_area(pdf_page, area))
+}
+
+fn page_of<'a>(pdf: &'a Pdf, page: usize) -> Result<&'a Page<'a>, PageImageError> {
+    page.checked_sub(1)
+        .and_then(|index| pdf.pages().get(index))
+        .ok_or(PageImageError::NoSuchPage(page))
+}
+
+/// Like hayro's `render`, but only one part of the page.
+fn draw_area(page: &Page<'_>, area: Rect) -> Pixmap {
+    let scale = (FIGURE_WIDTH_PX / area.width()).min(FIGURE_HEIGHT_PX / area.height());
+    // At most the limits above, so this fits.
+    let pixels = |points: f64| (points * scale).round().max(1.0) as u16;
+    let mut context = RenderContext::new(pixels(area.width()), pixels(area.height()));
+    let to_pixels = Affine::scale(scale)
+        * Affine::translate(-area.origin().to_vec2())
+        * page.initial_transform(true).to_kurbo();
+    render_into(
+        page,
+        &RenderCache::new(),
+        &InterpreterSettings::default(),
+        &RenderSettings::default(),
+        &mut context,
+        to_pixels,
+    );
+    context.flush();
+    let mut pixmap = Pixmap::new(context.width(), context.height());
+    context.render_with(
+        &mut pixmap,
+        &mut Resources::default(),
+        RasterizerSettings {
+            target_init: TargetInit::Clear(WHITE),
+            ..Default::default()
+        },
+    );
+    pixmap
+}
+
+fn as_webp(pixmap: &Pixmap) -> Result<Vec<u8>, PageImageError> {
     // The background is solid white, so every pixel is opaque and alpha can go.
     let rgb: Vec<u8> = pixmap
         .data_as_u8_slice()
@@ -112,7 +170,7 @@ mod tests {
     use printpdf::{Mm, PdfDocument, PdfPage, PdfSaveOptions};
     use rstest::{fixture, rstest};
 
-    use crate::pdf::gen_fixture_pdfs::{BOILER, NO_TEXT, TestPdfs};
+    use crate::pdf::gen_fixture_pdfs::{BOILER, NO_TEXT, TestPdfs, curves, pdf_with_pages};
 
     use super::*;
 
@@ -198,6 +256,28 @@ mod tests {
             // hayro may still find the page, so either result is fine.
             let _ = page_as_webp(cut, 1, PageImageSize::Thumbnail);
         }
+    }
+
+    // 100 x 75 points with 3 points of space around, on a page of 400 x 600.
+    #[test]
+    fn a_figure_is_cut_out_of_the_page() {
+        let pdf = pdf_with_pages(&[&curves(60, 100.0, 380.0, 100.0)]);
+        let image = decode(&figure_as_webp(pdf.clone(), 1, 1).unwrap());
+        assert_eq!(image.width(), 600);
+        assert!((400..=560).contains(&image.height()), "{}", image.height());
+        assert!(has_dark_pixels(&image));
+        assert_eq!(image.get_pixel(0, 0).0, [255, 255, 255]);
+
+        for missing in [0, 2, usize::MAX] {
+            assert!(matches!(
+                figure_as_webp(pdf.clone(), 1, missing),
+                Err(PageImageError::NoSuchFigure { page: 1, figure }) if figure == missing
+            ));
+        }
+        assert!(matches!(
+            figure_as_webp(pdf, 2, 1),
+            Err(PageImageError::NoSuchPage(2))
+        ));
     }
 
     #[test]
