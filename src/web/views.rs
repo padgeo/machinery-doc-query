@@ -4,15 +4,18 @@
 //! Model output and PDF text are untrusted: askama escapes everything it prints, and nothing
 //! here or in the templates may turn that off (no `|safe`).
 
+use std::collections::HashSet;
+
 use askama::Template;
 use askama_web::WebTemplate;
 
-use super::docs::doc_href;
+use super::{docs::doc_href, page_images::page_image_href};
 use crate::{
     answer::{Answer, AnswerStep, Source},
     app::Asked,
     chunk::RetrievedChunk,
     doctor::{Check, Report, Status},
+    pdf::page_image::PageImageSize,
 };
 
 /// The ask page. `answer` is shown under the form when the form was sent without JavaScript;
@@ -76,6 +79,17 @@ pub struct StepView {
     pub warnings: Vec<String>,
     /// `[1, 2]`, or `[no source]` when the step cites nothing, as in the CLI.
     pub citations: String,
+    /// The cited pages with a drawing, when the PDFs are served.
+    pub drawings: Vec<DrawingView>,
+}
+
+/// A cited page shown as a small image that opens a large one.
+#[derive(Debug, PartialEq)]
+pub struct DrawingView {
+    pub file: String,
+    pub page: usize,
+    pub thumbnail: String,
+    pub enlarged: String,
 }
 
 #[derive(Debug, PartialEq)]
@@ -98,7 +112,9 @@ pub struct PassageView {
 
 impl AnswerView {
     /// `link`: whether the PDFs are served, so that the sources and passages can link to them.
-    pub fn from_asked(asked: Asked, link: bool) -> AnswerView {
+    /// `drawings`: the numbers of the sources whose page has a drawing. Each of those pages is
+    /// shown once, under the first step that cites it: steps in a row often cite the same page.
+    pub fn from_asked(asked: Asked, link: bool, drawings: &HashSet<usize>) -> AnswerView {
         match asked {
             Asked::Answer(Answer::Unable { reason }) => AnswerView::Unable {
                 reason: reason.trim().to_owned(),
@@ -107,15 +123,21 @@ impl AnswerView {
                 summary,
                 steps,
                 sources,
-            }) => AnswerView::Steps {
-                summary: summary.trim().to_owned(),
-                steps: steps.iter().map(step_view).collect(),
-                sources: sources
-                    .iter()
-                    .zip(1..)
-                    .map(|(source, number)| source_view(source, number, link))
-                    .collect(),
-            },
+            }) => {
+                let mut to_show = drawings.clone();
+                AnswerView::Steps {
+                    summary: summary.trim().to_owned(),
+                    steps: steps
+                        .iter()
+                        .map(|step| step_view(step, &sources, &mut to_show))
+                        .collect(),
+                    sources: sources
+                        .iter()
+                        .zip(1..)
+                        .map(|(source, number)| source_view(source, number, link))
+                        .collect(),
+                }
+            }
             Asked::Passages { chunks, note } => AnswerView::Passages {
                 passages: chunks
                     .iter()
@@ -136,7 +158,9 @@ impl AnswerView {
     }
 }
 
-fn step_view(step: &AnswerStep) -> StepView {
+/// `to_show`: the sources with a drawing that no step has shown yet. The ones this step cites are
+/// taken out.
+fn step_view(step: &AnswerStep, sources: &[Source], to_show: &mut HashSet<usize>) -> StepView {
     let citations = if step.sources.is_empty() {
         "[no source]".to_owned()
     } else {
@@ -152,7 +176,22 @@ fn step_view(step: &AnswerStep) -> StepView {
             .filter(|warning| !warning.is_empty())
             .collect(),
         citations,
+        drawings: step
+            .sources
+            .iter()
+            .filter(|number| to_show.remove(number))
+            .filter_map(|number| drawing_view(sources.get(number.checked_sub(1)?)?))
+            .collect(),
     }
+}
+
+fn drawing_view(source: &Source) -> Option<DrawingView> {
+    Some(DrawingView {
+        file: source.file.display().to_string(),
+        page: source.page,
+        thumbnail: page_image_href(&source.file, source.page, PageImageSize::Thumbnail)?,
+        enlarged: page_image_href(&source.file, source.page, PageImageSize::Enlarged)?,
+    })
 }
 
 fn source_view(source: &Source, number: usize, link: bool) -> SourceView {
@@ -291,7 +330,7 @@ mod tests {
 
     // The view when the PDFs are not served: no links.
     fn unlinked(asked: Asked) -> AnswerView {
-        AnswerView::from_asked(asked, false)
+        AnswerView::from_asked(asked, false, &HashSet::new())
     }
 
     fn fragment(view: AnswerView) -> String {
@@ -313,11 +352,13 @@ mod tests {
                         instruction: "Open the drain valve.".to_owned(),
                         warnings: vec!["WARNING: scalding water.".to_owned()],
                         citations: "[1, 2]".to_owned(),
+                        drawings: vec![],
                     },
                     StepView {
                         instruction: "Tighten the bolts.".to_owned(),
                         warnings: vec![],
                         citations: "[no source]".to_owned(),
+                        drawings: vec![],
                     },
                 ],
                 sources: vec![
@@ -401,7 +442,7 @@ mod tests {
     #[test]
     fn with_the_pdfs_served_sources_and_passages_get_links() {
         let AnswerView::Steps { sources, .. } =
-            AnswerView::from_asked(Asked::Answer(drain()), true)
+            AnswerView::from_asked(Asked::Answer(drain()), true, &HashSet::new())
         else {
             panic!("expected the steps");
         };
@@ -423,6 +464,7 @@ mod tests {
                 note: None,
             },
             true,
+            &HashSet::new(),
         );
         let AnswerView::Passages { passages, .. } = passages else {
             panic!("expected the passages");
@@ -444,7 +486,8 @@ mod tests {
                 page: 1,
             }],
         };
-        let AnswerView::Steps { sources, .. } = AnswerView::from_asked(Asked::Answer(answer), true)
+        let AnswerView::Steps { sources, .. } =
+            AnswerView::from_asked(Asked::Answer(answer), true, &HashSet::new())
         else {
             panic!("expected the steps");
         };
@@ -455,7 +498,11 @@ mod tests {
 
     #[test]
     fn a_linked_source_opens_in_a_new_tab() {
-        let html = fragment(AnswerView::from_asked(Asked::Answer(drain()), true));
+        let html = fragment(AnswerView::from_asked(
+            Asked::Answer(drain()),
+            true,
+            &HashSet::new(),
+        ));
         assert!(
             html.contains(
                 r#"[1] <a href="/docs/boiler.pdf#page=3" target="_blank" rel="noopener">boiler.pdf, page 3</a>"#
@@ -469,9 +516,93 @@ mod tests {
                 note: None,
             },
             true,
+            &HashSet::new(),
         ));
         assert!(
             html.contains(r#"<a href="/docs/boiler.pdf#page=3" target="_blank" rel="noopener">boiler.pdf, page 3, score 0.90</a>"#),
+            "got: {html}"
+        );
+    }
+
+    // Three steps: the first cites both sources, the second the first again, the last none.
+    fn steps_with_drawings(drawings: &[usize]) -> AnswerView {
+        let Answer::Steps {
+            summary,
+            mut steps,
+            sources,
+        } = drain()
+        else {
+            panic!("expected the steps");
+        };
+        steps.insert(
+            1,
+            AnswerStep {
+                instruction: "Let it run.".to_owned(),
+                warnings: vec![],
+                sources: vec![1],
+            },
+        );
+        let answer = Answer::Steps {
+            summary,
+            steps,
+            sources,
+        };
+        let drawings = drawings.iter().copied().collect();
+        AnswerView::from_asked(Asked::Answer(answer), true, &drawings)
+    }
+
+    #[test]
+    fn a_page_with_a_drawing_is_shown_once_under_the_first_step_that_cites_it() {
+        let AnswerView::Steps { steps, .. } = steps_with_drawings(&[1, 2]) else {
+            panic!("expected the steps");
+        };
+        assert_eq!(
+            steps[0].drawings,
+            [
+                DrawingView {
+                    file: "boiler.pdf".to_owned(),
+                    page: 3,
+                    thumbnail: "/page-images/boiler.pdf?page=3&size=thumbnail".to_owned(),
+                    enlarged: "/page-images/boiler.pdf?page=3&size=enlarged".to_owned(),
+                },
+                DrawingView {
+                    file: "manuals/pump 2.pdf".to_owned(),
+                    page: 7,
+                    thumbnail: "/page-images/manuals/pump%202.pdf?page=7&size=thumbnail".to_owned(),
+                    enlarged: "/page-images/manuals/pump%202.pdf?page=7&size=enlarged".to_owned(),
+                },
+            ]
+        );
+        assert!(steps[1].drawings.is_empty() && steps[2].drawings.is_empty());
+    }
+
+    #[test]
+    fn the_thumbnail_is_under_the_warnings_and_opens_the_large_image_in_a_new_tab() {
+        let html = fragment(steps_with_drawings(&[2]));
+        assert_eq!(html.matches("<img ").count(), 1, "got: {html}");
+        let link = html
+            .find(r#"<a href="/page-images/manuals/pump%202.pdf?page=7&#38;size=enlarged" target="_blank" rel="noopener""#)
+            .unwrap_or_else(|| panic!("no link: {html}"));
+        let image = html
+            .find(r#"<img src="/page-images/manuals/pump%202.pdf?page=7&#38;size=thumbnail""#)
+            .unwrap_or_else(|| panic!("no image: {html}"));
+        assert!(
+            html.contains(r#"alt="Drawing on page 7 of manuals/pump 2.pdf""#),
+            "got: {html}"
+        );
+        let warning = html.find("WARNING: scalding water.").unwrap();
+        let next_step = html.find("Let it run.").unwrap();
+        assert!(
+            warning < link && link < image && image < next_step,
+            "out of order: {html}"
+        );
+    }
+
+    #[test]
+    fn without_drawings_there_are_no_thumbnails() {
+        let html = fragment(steps_with_drawings(&[]));
+        assert!(
+            !html.contains("<img") && !html.contains("class=\"drawings\""),
             "got: {html}"
         );
     }
@@ -577,7 +708,7 @@ mod tests {
             }],
         };
         let views = [
-            unlinked(Asked::Answer(answer)),
+            AnswerView::from_asked(Asked::Answer(answer), true, &HashSet::from([1])),
             AnswerView::Unable {
                 reason: TAG.to_owned(),
             },

@@ -35,6 +35,7 @@ src/
   pdf/
     mod.rs
     extract.rs              — wraps pdf-extract, PdfExtractionError
+    drawings.rs             — pages_with_drawings: does a page have a drawing larger than an icon
     page_image.rs           — page_as_webp: draws one page with hayro, in two sizes
   vector_store/
     mod.rs
@@ -58,7 +59,7 @@ src/
     upload.rs                  — Add manuals: multipart upload into --docs-dir, saved_name (bare .pdf names), App::ingest, one upload at a time
     views.rs                   — what the pages show (AnswerView, ReportView) and the askama template structs
     docs.rs                    — --docs-dir: doc_href (per-segment percent-encoding), PDF-only ServeDir
-    page_images.rs             — /page-images/<file>?page=&size=: a page as an image, with a cache, a limit on pages drawn at once and a time limit
+    page_images.rs             — /page-images/<file>?page=&size=: a page as an image, with a cache, a limit on pages drawn at once and a time limit; which cited pages get a thumbnail
 templates/                      — askama: base.html, ask.html, _answer.html, status.html, _report.html, upload.html, _upload.html
 assets/htmx.min.js              — htmx 2.0.11, baked into the binary
 tests/

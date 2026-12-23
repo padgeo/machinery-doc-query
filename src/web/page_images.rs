@@ -4,10 +4,11 @@
 //!
 //! Drawing a page takes far more work than sending a file, and a damaged PDF can take very long,
 //! so only a few pages are drawn at once, a request gives up after a while, and the images drawn
-//! last are kept in memory.
+//! last are kept in memory. Finding out which pages have a drawing, for the thumbnails in an
+//! answer, reads the same files and is limited the same way.
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, HashSet, VecDeque},
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
     thread,
@@ -23,9 +24,19 @@ use axum::{
     routing::get,
 };
 use serde::Deserialize;
-use tokio::sync::{Semaphore, oneshot};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore, oneshot},
+    task::JoinSet,
+};
 
-use crate::pdf::page_image::{PageImageError, PageImageSize, page_as_webp};
+use super::docs::url_path;
+use crate::{
+    answer::Source,
+    pdf::{
+        drawings::pages_with_drawings,
+        page_image::{PageImageError, PageImageSize, page_as_webp},
+    },
+};
 
 /// Where the page images are served.
 pub const PAGE_IMAGES_PREFIX: &str = "/page-images";
@@ -36,31 +47,38 @@ const MAX_DRAWING: usize = 4;
 /// How long a request waits for its image, the wait for its turn included.
 const TIME_LIMIT: Duration = Duration::from_secs(20);
 
+/// How long an answer waits to learn which of its pages have a drawing. After that it is shown
+/// without the thumbnails that are not known yet.
+const CHECK_TIME_LIMIT: Duration = Duration::from_secs(3);
+
 /// How much memory the kept images may take: about 100 large ones.
 const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
-/// The routes under `/page-images`, for the PDFs of `dir`.
-pub fn page_images_router<S: Clone + Send + Sync + 'static>(dir: &Path) -> Router<S> {
-    let cores = thread::available_parallelism().map_or(1, |cores| cores.get());
-    router_for(PageImages {
-        dir: dir.to_owned(),
-        permits: Arc::new(Semaphore::new(cores.min(MAX_DRAWING))),
-        time_limit: TIME_LIMIT,
-        cache: Arc::new(Mutex::new(Cache::new(MAX_CACHE_BYTES))),
-    })
+/// The link to the image of `page` of `file`, for a `source_file` as ingest stores it. `None`
+/// when the path cannot be a file inside the folder, as for `doc_href`.
+pub fn page_image_href(file: &Path, page: usize, size: PageImageSize) -> Option<String> {
+    let size = match size {
+        PageImageSize::Thumbnail => "thumbnail",
+        PageImageSize::Enlarged => "enlarged",
+    };
+    let path = url_path(PAGE_IMAGES_PREFIX, file)?;
+    Some(format!("{path}?page={page}&size={size}"))
 }
 
-fn router_for<S: Clone + Send + Sync + 'static>(images: PageImages) -> Router<S> {
+/// The routes under `/page-images`.
+pub fn page_images_router<S: Clone + Send + Sync + 'static>(images: PageImages) -> Router<S> {
     Router::new()
         .route("/{*file}", get(page_image))
         .with_state(images)
 }
 
+/// Draws and checks the pages of the PDFs in `dir`. A clone shares the limits and the cache.
 #[derive(Clone)]
-struct PageImages {
+pub struct PageImages {
     dir: PathBuf,
     permits: Arc<Semaphore>,
     time_limit: Duration,
+    check_time_limit: Duration,
     cache: Arc<Mutex<Cache>>,
 }
 
@@ -98,6 +116,70 @@ fn pdf_in(dir: &Path, file: &str) -> Option<PathBuf> {
 }
 
 impl PageImages {
+    pub fn new(dir: &Path) -> PageImages {
+        let cores = thread::available_parallelism().map_or(1, |cores| cores.get());
+        PageImages {
+            dir: dir.to_owned(),
+            permits: Arc::new(Semaphore::new(cores.min(MAX_DRAWING))),
+            time_limit: TIME_LIMIT,
+            check_time_limit: CHECK_TIME_LIMIT,
+            cache: Arc::new(Mutex::new(Cache::new(MAX_CACHE_BYTES))),
+        }
+    }
+
+    /// Which of `sources` cite a page with a drawing, by their number: from 1, as the steps
+    /// cite them. A file that is missing, broken or too slow to check has none, so this never
+    /// keeps an answer from being shown.
+    pub async fn with_drawings(&self, sources: &[Source]) -> HashSet<usize> {
+        // Each file is read once, however many of its pages are cited.
+        let mut cited: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
+        let path_of = |source: &Source| pdf_in(&self.dir, source.file.to_str()?);
+        for source in sources {
+            if let Some(path) = path_of(source) {
+                cited.entry(path).or_default().push(source.page);
+            }
+        }
+        let mut checks = JoinSet::new();
+        for (path, pages) in cited {
+            let images = self.clone();
+            checks.spawn(async move {
+                let check = images.check(path.clone(), pages);
+                match tokio::time::timeout(images.check_time_limit, check).await {
+                    Ok(pages) => pages.into_iter().map(|page| (path.clone(), page)).collect(),
+                    Err(_) => {
+                        tracing::warn!("Gave up looking for drawings in {}", path.display());
+                        Vec::new()
+                    }
+                }
+            });
+        }
+        let drawings: HashSet<(PathBuf, usize)> =
+            checks.join_all().await.into_iter().flatten().collect();
+        (1..)
+            .zip(sources)
+            .filter(|(_, source)| {
+                path_of(source).is_some_and(|path| drawings.contains(&(path, source.page)))
+            })
+            .map(|(number, _)| number)
+            .collect()
+    }
+
+    async fn check(&self, path: PathBuf, pages: Vec<usize>) -> Vec<usize> {
+        let Ok(permit) = self.permits.clone().acquire_owned().await else {
+            return Vec::new();
+        };
+        let checked = on_own_thread(permit, move || {
+            let found = std::fs::read(&path)
+                .map_err(anyhow::Error::from)
+                .and_then(|pdf| Ok(pages_with_drawings(pdf, &pages)?));
+            found.unwrap_or_else(|err| {
+                tracing::warn!("Could not look for drawings in {}: {err:#}", path.display());
+                Vec::new()
+            })
+        });
+        checked.await.unwrap_or_default()
+    }
+
     async fn get(&self, path: PathBuf, wanted: Wanted) -> Result<Bytes, StatusCode> {
         // Whatever keeps the file from being opened, for the browser it is not there.
         let metadata = tokio::fs::metadata(&path)
@@ -126,31 +208,42 @@ impl PageImages {
             return Ok(webp);
         }
 
-        // Not `spawn_blocking`: the server waits for those when it stops, so a PDF that never
-        // finishes would keep Ctrl-C from working. The permit goes along, so a page that is
-        // still being drawn after its request gave up keeps counting towards the limit.
-        let (sender, drawn) = oneshot::channel();
         let cache = self.cache.clone();
-        thread::Builder::new()
-            .name("page-image".to_owned())
-            .spawn(move || {
-                let _permit = permit;
-                let result = draw(&key);
-                if let Ok(webp) = &result {
-                    lock(&cache).insert(key, webp.clone());
-                }
-                // Nobody listens any more when the request gave up.
-                let _ = sender.send(result);
-            })
-            .map_err(|err| {
-                tracing::error!("Could not start a thread to draw a page: {err}");
-                StatusCode::INTERNAL_SERVER_ERROR
-            })?;
-        // Without a result the thread panicked, which is printed already.
+        let drawn = on_own_thread(permit, move || {
+            let result = draw(&key);
+            // Kept even when the request gave up, for when it is asked again.
+            if let Ok(webp) = &result {
+                lock(&cache).insert(key, webp.clone());
+            }
+            result
+        });
         drawn
             .await
             .unwrap_or(Err(StatusCode::INTERNAL_SERVER_ERROR))
     }
+}
+
+/// Runs `work` on a thread of its own. `None` when it panicked, which is printed already, or
+/// when there is no thread to be had.
+///
+/// Not `spawn_blocking`: the server waits for those when it stops, so a PDF that never finishes
+/// would keep Ctrl-C from working. The permit goes along, so work that goes on after its
+/// request gave up keeps counting towards the limit.
+async fn on_own_thread<T: Send + 'static>(
+    permit: OwnedSemaphorePermit,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (sender, done) = oneshot::channel();
+    thread::Builder::new()
+        .name("page-image".to_owned())
+        .spawn(move || {
+            let _permit = permit;
+            // Nobody listens any more when the request gave up.
+            let _ = sender.send(work());
+        })
+        .inspect_err(|err| tracing::error!("Could not start a thread for a page: {err}"))
+        .ok()?;
+    done.await.ok()
 }
 
 fn draw(key: &Key) -> Result<Bytes, StatusCode> {
@@ -243,7 +336,7 @@ mod tests {
     use tempfile::TempDir;
     use tower::ServiceExt;
 
-    use crate::pdf::gen_fixture_pdfs::{BOILER, PUMP, TestPdfs};
+    use crate::pdf::gen_fixture_pdfs::{BOILER, PUMP, TestPdfs, curves, pdf_with_pages};
 
     use super::*;
 
@@ -271,6 +364,7 @@ mod tests {
                 dir: docs,
                 permits: Arc::new(Semaphore::new(2)),
                 time_limit: TIME_LIMIT,
+                check_time_limit: CHECK_TIME_LIMIT,
                 cache: Arc::new(Mutex::new(Cache::new(MAX_CACHE_BYTES))),
             };
             Docs { root, images }
@@ -278,7 +372,7 @@ mod tests {
 
         async fn get(&self, uri: &str) -> (StatusCode, Option<String>, Bytes) {
             let router: Router =
-                Router::new().nest(PAGE_IMAGES_PREFIX, router_for(self.images.clone()));
+                Router::new().nest(PAGE_IMAGES_PREFIX, page_images_router(self.images.clone()));
             let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
             let response = router.oneshot(request).await.unwrap();
             let status = response.status();
@@ -430,6 +524,87 @@ mod tests {
 
         assert_eq!(status, StatusCode::OK);
         assert_ne!(before, after);
+    }
+
+    // ---- the thumbnails of an answer ----
+
+    fn source(file: &str, page: usize) -> Source {
+        Source {
+            file: PathBuf::from(file),
+            page,
+        }
+    }
+
+    // Page 1 of `drawn.pdf` has a drawing and page 2 has none.
+    fn docs_with_a_drawing() -> Docs {
+        let docs = Docs::new();
+        let pdf = pdf_with_pages(&[&curves(60, 100.0, 100.0, 80.0), ""]);
+        fs::write(docs.images.dir.join("drawn.pdf"), &pdf).unwrap();
+        fs::write(docs.root.path().join("drawn-outside.pdf"), pdf).unwrap();
+        docs
+    }
+
+    #[tokio::test]
+    async fn sources_with_a_drawing_are_named_by_their_number() {
+        let docs = docs_with_a_drawing();
+        let sources = [
+            source("boiler.pdf", 1),
+            source("drawn.pdf", 2),
+            source("drawn.pdf", 1),
+            source("broken.pdf", 1),
+            source("missing.pdf", 1),
+            source("../drawn-outside.pdf", 1),
+            source("drawn.pdf", 9),
+        ];
+        assert_eq!(
+            docs.images.with_drawings(&sources).await,
+            HashSet::from([3])
+        );
+        assert!(docs.images.with_drawings(&[]).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_answer_does_not_wait_long_for_its_thumbnails() {
+        let mut docs = docs_with_a_drawing();
+        docs.images.check_time_limit = Duration::from_millis(50);
+        let _all = docs
+            .images
+            .permits
+            .clone()
+            .try_acquire_many_owned(2)
+            .unwrap();
+
+        let sources = [source("drawn.pdf", 1)];
+        let found = docs.images.with_drawings(&sources);
+
+        let found = tokio::time::timeout(Duration::from_secs(5), found)
+            .await
+            .expect("should give up by itself");
+        assert!(found.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_panic_on_the_thread_is_no_result_and_gives_the_permit_back() {
+        let permits = Arc::new(Semaphore::new(1));
+        let permit = permits.clone().acquire_owned().await.unwrap();
+        let result: Option<()> = on_own_thread(permit, || panic!("the renderer blew up")).await;
+        assert_eq!(result, None);
+        let _back = tokio::time::timeout(Duration::from_secs(5), permits.acquire())
+            .await
+            .expect("the permit should come back")
+            .unwrap();
+    }
+
+    // The link page_image_href makes is the one that is served.
+    #[tokio::test]
+    async fn the_links_to_the_images_are_served() {
+        for size in [PageImageSize::Thumbnail, PageImageSize::Enlarged] {
+            let href = page_image_href(Path::new("pump manuals/p #1.pdf"), 1, size).unwrap();
+            let (status, _, _) = Docs::new().get(&href).await;
+            assert_eq!(status, StatusCode::OK, "{href}");
+        }
+        let outside = page_image_href(Path::new("../a.pdf"), 1, PageImageSize::Thumbnail);
+        assert_eq!(outside, None);
     }
 
     #[test]

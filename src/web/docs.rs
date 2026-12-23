@@ -43,11 +43,16 @@ pub fn open_docs_dir(given: &Path) -> Result<PathBuf> {
 /// `None` when the path cannot be a file inside the folder: an absolute path, `..`, or a name
 /// that is not UTF-8.
 pub fn doc_href(file: &Path, page: usize) -> Option<String> {
+    Some(format!("{}#page={page}", url_path(DOCS_PREFIX, file)?))
+}
+
+/// The path of a URL for `file` under `prefix`, encoded and checked as `doc_href` says.
+pub(super) fn url_path(prefix: &str, file: &Path) -> Option<String> {
     let mut url = url::Url::parse("http://docs.invalid/").expect("a valid base");
     {
         let mut segments = url.path_segments_mut().expect("an http URL has segments");
         segments.clear();
-        segments.push(&DOCS_PREFIX[1..]);
+        segments.push(&prefix[1..]);
         let mut parts = 0;
         for component in file.components() {
             match component {
@@ -61,7 +66,7 @@ pub fn doc_href(file: &Path, page: usize) -> Option<String> {
             return None;
         }
     }
-    Some(format!("{}#page={page}", url.path()))
+    Some(url.path().to_owned())
 }
 
 /// The routes under `/docs`: the PDFs of `dir`, and a 404 for everything else.

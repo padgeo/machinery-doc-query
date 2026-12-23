@@ -11,6 +11,13 @@
       {% for warning in step.warnings %}
       <div class="warning">{{ warning }}</div>
       {% endfor %}
+      {% if !step.drawings.is_empty() %}
+      <div class="drawings">
+        {% for drawing in step.drawings %}
+        <a href="{{ drawing.enlarged }}" target="_blank" rel="noopener" title="Open a large image of this page"><img src="{{ drawing.thumbnail }}" width="300" loading="lazy" alt="Drawing on page {{ drawing.page }} of {{ drawing.file }}"><span>{{ drawing.file }}, page {{ drawing.page }}</span></a>
+        {% endfor %}
+      </div>
+      {% endif %}
     </li>
     {% endfor %}
   </ol>

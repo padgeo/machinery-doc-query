@@ -9,7 +9,10 @@ mod page_images;
 mod upload;
 mod views;
 
-use std::{future::Future, io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet, future::Future, io, net::SocketAddr, path::PathBuf, sync::Arc,
+    time::Duration,
+};
 
 use axum::{
     Form, Router,
@@ -26,8 +29,12 @@ use tokio::net::TcpListener;
 use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
 use tracing::Level;
 
-use crate::app::App;
+use crate::{
+    answer::Answer,
+    app::{App, Asked},
+};
 pub use docs::{doc_href, open_docs_dir};
+use page_images::PageImages;
 use views::{AnswerFragment, AnswerView, AskPage, ReportFragment, ReportView, StatusPage};
 
 /// htmx 2.0.11, the minified release file. It is served by the binary itself, so the page works
@@ -40,6 +47,8 @@ pub struct AppState {
     /// The ingested folder, from `--docs-dir` and checked by `open_docs_dir`. With it, the PDFs
     /// and images of their pages are served and the sources are links; without it, the sources are plain text.
     pub docs_dir: Option<PathBuf>,
+    /// Draws the pages of the PDFs in `docs_dir`.
+    page_images: Option<PageImages>,
     /// How long a question may take before the page gives up on it: `--web-timeout-secs`.
     pub ask_timeout: Duration,
     /// Held while an upload is being ingested, so that only one runs at a time.
@@ -50,6 +59,7 @@ impl AppState {
     pub fn new(app: App, docs_dir: Option<PathBuf>, ask_timeout: Duration) -> AppState {
         AppState {
             app,
+            page_images: docs_dir.as_deref().map(PageImages::new),
             docs_dir,
             ask_timeout,
             upload_lock: tokio::sync::Mutex::new(()),
@@ -80,9 +90,11 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/assets/htmx.min.js", get(htmx));
     if let Some(dir) = &state.docs_dir {
         router = router.nest(docs::DOCS_PREFIX, docs::docs_router(dir));
+    }
+    if let Some(images) = &state.page_images {
         router = router.nest(
             page_images::PAGE_IMAGES_PREFIX,
-            page_images::page_images_router(dir),
+            page_images::page_images_router(images.clone()),
         );
     }
     // One log line per request when it ends, with the method, the path, the status and how
@@ -213,10 +225,13 @@ async fn ask(
                 .app
                 .ask(&request.question, request.top_k, request.retrieval_only);
             match tokio::time::timeout(state.ask_timeout, asking).await {
-                Ok(Ok(asked)) => (
-                    StatusCode::OK,
-                    AnswerView::from_asked(asked, state.docs_dir.is_some()),
-                ),
+                Ok(Ok(asked)) => {
+                    let drawings = drawings_in(&state, &asked).await;
+                    (
+                        StatusCode::OK,
+                        AnswerView::from_asked(asked, state.docs_dir.is_some(), &drawings),
+                    )
+                }
                 Ok(Err(err)) => {
                     tracing::error!("Could not answer a question: {err:#}");
                     (
@@ -241,6 +256,16 @@ async fn ask(
             answer: Some(view),
         };
         (status, page).into_response()
+    }
+}
+
+/// The numbers of the sources whose page has a drawing. None without `--docs-dir`.
+async fn drawings_in(state: &AppState, asked: &Asked) -> HashSet<usize> {
+    match (&state.page_images, asked) {
+        (Some(images), Asked::Answer(Answer::Steps { sources, .. })) => {
+            images.with_drawings(sources).await
+        }
+        _ => HashSet::new(),
     }
 }
 
@@ -663,6 +688,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn the_drawings_of_an_answer_are_looked_up_only_with_a_docs_folder() {
+        use crate::{
+            answer::Source,
+            pdf::gen_fixture_pdfs::{curves, pdf_with_pages},
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let pdf = pdf_with_pages(&[&curves(60, 100.0, 100.0, 80.0)]);
+        std::fs::write(folder.path().join("drawn.pdf"), pdf).unwrap();
+        let asked = Asked::Answer(Answer::Steps {
+            summary: String::new(),
+            steps: vec![],
+            sources: vec![Source {
+                file: "drawn.pdf".into(),
+                page: 1,
+            }],
+        });
+
+        let found = drawings_in(&state_with_docs(folder.path()), &asked).await;
+        assert_eq!(found, HashSet::from([1]));
+        assert!(drawings_in(&state(), &asked).await.is_empty());
     }
 
     #[rstest]
