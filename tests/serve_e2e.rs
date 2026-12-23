@@ -85,13 +85,17 @@ fn start_with(bind: &str, more: &[&str], env: &[(&str, &str)]) -> Server {
     Server { child, addr }
 }
 
-// The first line of stdout, or a failure after 30 s instead of a test that hangs.
+// The first line of stdout, or a failure after 30 s instead of a test that hangs. The rest is
+// read and thrown away until the server stops, so that stdout stays open the way a terminal
+// keeps it: closing it early is a different case (a_closed_stdout_does_not_stop_serve).
 fn first_line(stdout: ChildStdout) -> String {
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        let mut stdout = BufReader::new(stdout);
         let mut line = String::new();
-        let _ = BufReader::new(stdout).read_line(&mut line);
+        let _ = stdout.read_line(&mut line);
         let _ = sender.send(line);
+        let _ = std::io::copy(&mut stdout, &mut std::io::sink());
     });
     receiver
         .recv_timeout(Duration::from_secs(30))
@@ -254,6 +258,48 @@ fn the_docs_folder_serves_its_pdfs_and_nothing_else() {
     let env = get(server.addr, "/docs/.env");
     assert!(env.starts_with("HTTP/1.0 404"), "got: {env}");
     assert!(!env.contains("secret"), "got: {env}");
+}
+
+// Nobody reads stdout (it was closed, or `serve | head -1`): the startup lines are lost, but the
+// server must keep running. println! would panic on the broken pipe and stop it.
+#[test]
+fn a_closed_stdout_does_not_stop_serve() {
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let docs = TempDir::new().unwrap();
+    let folder = TempDir::new().unwrap();
+    let child = serve_command(&folder, qdrant_url(), "hash")
+        .args(["serve", "--bind", &addr.to_string()])
+        .args(["--docs-dir", docs.path().to_str().unwrap()])
+        .stdout(writer)
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the binary starts");
+    let mut server = Server { child, addr };
+
+    let started = std::time::Instant::now();
+    while TcpStream::connect(addr).is_err() {
+        if let Some(status) = server.child.try_wait().unwrap() {
+            panic!("serve stopped with {status} when its stdout was closed");
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "serve never listened"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        server.child.try_wait().unwrap().is_none(),
+        "serve stopped after it listened"
+    );
+    assert!(get(addr, "/health").starts_with("HTTP/1.0 200 OK"));
 }
 
 // With RUST_LOG=info every request gets a line on stderr, with its method, path and status,

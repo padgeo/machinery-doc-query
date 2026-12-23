@@ -9,7 +9,7 @@ use crate::{
 };
 use anyhow::{Context, Error, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum, value_parser};
-use std::{fmt::Display, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{fmt::Display, io::Write, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 #[derive(ValueEnum, Clone, Debug)]
 pub enum ProviderKind {
@@ -334,16 +334,20 @@ async fn process_serve(
     let docs_dir = docs_dir.as_deref().map(web::open_docs_dir).transpose()?;
     let azure = AzureUse::for_query(&connection.provider_kind, false);
     let app = App::connect(connection, azure).await?;
+    // These lines are for whoever watches. A server must not stop because nobody reads them
+    // (a closed stdout, `serve | head -1`), and println! would panic on the broken pipe, so
+    // their errors are ignored.
     if let Some(warning) = web::bind_warning(&bind) {
-        eprintln!("{warning}");
+        let _ = writeln!(std::io::stderr(), "{warning}");
     }
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .with_context(|| format!("Cannot listen on {bind}"))?;
     let addr = listener.local_addr()?;
-    println!("Listening on http://{addr}");
+    let mut out = std::io::stdout();
+    let _ = writeln!(out, "Listening on http://{addr}");
     if let Some(dir) = &docs_dir {
-        println!("Serving the PDFs in {}", dir.display());
+        let _ = writeln!(out, "Serving the PDFs in {}", dir.display());
     }
     let state = AppState::new(app, docs_dir, ask_timeout);
     web::serve(listener, Arc::new(state), ctrl_c())
