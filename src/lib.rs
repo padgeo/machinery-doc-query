@@ -1,5 +1,6 @@
 pub mod ai;
 pub mod answer;
+pub mod app;
 pub mod chunk;
 pub mod cli;
 pub mod config;
@@ -10,3 +11,4 @@ pub mod query;
 pub mod render;
 pub mod vector_store;
 pub mod warnings;
+pub mod web;

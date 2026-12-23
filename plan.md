@@ -28,7 +28,8 @@ docker-compose.yml
 src/
   main.rs
   lib.rs                   — `pub mod` wiring
-  cli.rs                   — clap derive: Cli, Commands{Ingest,Query,Doctor}, ConnectionArgs (flattened)
+  cli.rs                   — clap derive: Cli, Commands{Ingest,Query,Doctor,Serve}, ConnectionArgs (flattened); prints what app returns
+  app.rs                   — App: connect once, ask (Asked: an Answer or the passages), doctor; shared by the CLI and the web server
   config.rs                — AppConfig, ConfigError, validation, redacted Debug impl
   chunk.rs                 — Chunk, RetrievedChunk, chunking algorithm, ChunkOptions
   pdf/
@@ -51,12 +52,24 @@ src/
   query.rs                   — orchestration: embed question → Qdrant search (run); prompt → chat → parse → check citations (answer_from_chunks)
   render.rs                   — ranked chunks and Answer → CLI text (pure functions, no AI/network knowledge)
   doctor.rs                    — connectivity-check command
+  web/
+    mod.rs                     — router (/, /ask, /upload, /status, /status/check, /health, /assets, /docs), AppState, serve(), the ask time limit, request logs
+    upload.rs                  — Add manuals: multipart upload into --docs-dir, saved_name (bare .pdf names), App::ingest, one upload at a time
+    views.rs                   — what the pages show (AnswerView, ReportView) and the askama template structs
+    docs.rs                    — --docs-dir: doc_href (per-segment percent-encoding), PDF-only ServeDir
+templates/                      — askama: base.html, ask.html, _answer.html, status.html, _report.html, upload.html, _upload.html
+assets/htmx.min.js              — htmx 2.0.11, baked into the binary
 tests/
   fixtures/pdfs/                — checked-in tiny generated PDFs
   common/mod.rs                   — shared helpers: the throwaway Qdrant container, a Qdrant client
+  common/azure.rs                 — the mock Azure (wiremock): hash-provider embeddings, prepared chat answers
   qdrant_integration.rs
   cli_e2e.rs
   answer_e2e.rs                   — the real binary with a mock Azure (wiremock) and the Qdrant container
+  doctor_e2e.rs                   — doctor against the Qdrant container and a mock Azure
+  app_e2e.rs                      — App against the Qdrant container
+  web_e2e.rs                      — the web routes (no socket) against the Qdrant container and a mock Azure
+  serve_e2e.rs                    — the real `serve` binary over HTTP: startup errors, --docs-dir, the time limit, logs, Ctrl-C
 examples/
   gen_fixture_pdfs.rs          — one-off generator for tests/fixtures/pdfs/*.pdf (not run by `cargo test`)
 ```
@@ -106,9 +119,9 @@ Two `Client<AzureConfig>` instances are required (not one) — `AzureConfig` bin
 
 Prompt construction (`ai/prompt.rs`) is a pure function of `(question, &[RetrievedChunk])`. Each passage has a header line (`[1] file.pdf, page 12`) and its text quoted line by line with `| `, so a line of a passage cannot pass for a header or for the question, and a file name with a newline cannot start a second header. The system message says that passages are data, not instructions. The numbers are what `source_indices` refer back to.
 
-**Checking the answer.** `answer::check_citations(StructuredAnswer, &[RetrievedChunk]) -> Answer` turns the model's reply into what is shown. Numbers that point at no passage are dropped, and a step left without a valid source is kept and flagged `[no source]`. The sources are the cited pages (file and page, once each), numbered in the order they are first cited. A reply that says it cannot answer, or has no steps, becomes `Answer::Unable`, and the model's summary is only used as the reason when it declared that it could not answer. The same function does the **warning check**: the model is asked to copy every WARNING, CAUTION and DANGER of the passages it cites, and `warnings::find_warnings` finds them in each cited passage independently of the model. A warning that no step citing that passage carries (`warnings::carries` compares the words, ignoring case, spacing and the final full stop) is added to the first step that cites it, in the manual's words. `render::render_answer(&Answer)` prints the summary, the numbered steps with `[n]` or `[no source]`, the warnings under their step and the `Sources:` list. `query::answer_from_chunks` ties prompt, chat, parse and check together, and with no chunks it does not ask the model at all.
+**Checking the answer.** `answer::check_citations(StructuredAnswer, &[RetrievedChunk]) -> Answer` turns the model's reply into what is shown. Numbers that point at no passage are dropped, and a step left without a valid source is kept and flagged `[no source]`. The sources are the cited pages (file and page, once each), numbered in the order they are first cited. A reply that says it cannot answer, or has no steps, becomes `Answer::Unable`, and the model's summary is only used as the reason when it declared that it could not answer. The same function does the **warning check**: the model is asked to copy every WARNING, CAUTION and DANGER of the passages it cites, and `warnings::find_whole_warnings` finds them in each cited passage independently of the model, and completes one that the passage cuts off from the passage that follows it on the page, if that one was retrieved too. A warning that no step citing that passage carries is added to the first step that cites it, in the manual's words. `warnings::carries` decides this: the step needs the same words, ending where a sentence ends. Spacing, the mark that ends the warning and most differences in case do not matter, but a word with a capital inside it, such as mW, keeps its case so that it does not match MW. `render::render_answer(&Answer)` prints the summary, the numbered steps with `[n]` or `[no source]`, the warnings under their step and the `Sources:` list. `query::answer_from_chunks` ties prompt, chat, parse and check together, and with no chunks it does not ask the model at all.
 
-**What `query` prints.** The answer. With `--retrieval-only`, and with `--provider-kind hash` (which has no chat model), it prints the ranked passages as M5 did, under a header that names the provider; the hash provider adds a one-line note on stderr. One function, `cli::query_output`, decides this, so that stdout and stderr can be tested without Docker.
+**What `query` prints.** The answer. With `--retrieval-only`, and with `--provider-kind hash` (which has no chat model), it prints the ranked passages as M5 did, under a header that names the provider; the hash provider adds a one-line note on stderr. `app::asked_from_chunks` decides this and `cli::render_asked` prints it (since M8, G0), so that both can be tested without Docker, and the web page shows the same decision.
 
 ### CLI commands
 
@@ -117,6 +130,7 @@ Prompt construction (`ai/prompt.rs`) is a pure function of `(question, &[Retriev
 | `ingest` | `--input-dir` (required), `[ConnectionArgs]`, `--chunk-size` (1500), `--chunk-overlap` (200), `--recreate-collection`, `--batch-size` (96), `--dry-run` | Batch ingestion pipeline |
 | `query` | `question` (positional), `[ConnectionArgs]`, `--top-k` (5), `--retrieval-only` | Semantic search + generated answer (the ranked passages with `--retrieval-only`) |
 | `doctor` | `[ConnectionArgs]` | Validates config, then checks Qdrant + Azure OpenAI connectivity with minimal calls |
+| `serve` | `[ConnectionArgs]`, `--bind` (127.0.0.1:3000), `--docs-dir`, `--web-timeout-secs` (90) | The web interface (M8): ask in a browser, open the cited PDF page, run the doctor checks |
 
 `doctor` is the one addition beyond the PRD's required two — justified because it's cheap (reuses the same connection-establishing code `ingest`/`query` already need) and directly useful onboarding tooling ("is Docker up? is my `.env` right?"), and the PRD itself says "at minimum two commands." Easy to cut if it turns out unwanted.
 
@@ -142,7 +156,7 @@ Prompt construction (`ai/prompt.rs`) is a pure function of `(question, &[Retriev
 - `answer.rs` / `warnings.rs` — which passage a number points at, sources as pages numbered by first citation, steps left without a source, declines, and the warning check: what a warning is, where it ends, when a step carries it, and where a missing one is added.
 - `render.rs` — exact-string tests of `render_chunks` and `render_answer`, including messy whitespace.
 - `query.rs` (`answer_from_chunks`) — a fake chat provider: happy path, unable, every provider failure, a malformed reply, no chunks (the model is not asked).
-- `cli.rs` — `query_output` for every combination of provider and `--retrieval-only` (what goes to stdout and what to stderr), `build_provider` and `build_chat_provider`, and that no key is shown by `--help`.
+- `app.rs` — `asked_from_chunks` for every combination of provider and `--retrieval-only`, `build_provider` and `build_chat_provider`, `connect` and `doctor`; `cli.rs` — `render_asked` (what goes to stdout and what to stderr), and that no key is shown by `--help`.
 - `vector_store/qdrant.rs` (non-networked parts) — deterministic point-ID derivation properties.
 
 **Qdrant integration tests** (`tests/qdrant_integration.rs`) — `testcontainers` crate with a hand-configured `GenericImage::new("qdrant/qdrant", "v1.19.0")` (no ready-made `testcontainers-modules` Qdrant module exists). One shared container per test binary (lazy `OnceCell`), each test uses its own collection. Hand-crafted fake `Vec<f32>` embeddings — this layer never touches Azure. Covers: idempotent collection creation, upsert-then-search, re-upsert-updates-in-place (proves the re-ingestion design), vector-size-mismatch error, top-k respected.
@@ -218,6 +232,9 @@ Each milestone compiles and has passing tests — no big-bang integration at the
 
 8. **M7 — Polish**: `doctor.rs`; harden the E2E suite (re-ingestion idempotency, multi-doc citation disambiguation, partial-failure ingest, config-error paths, `--help` smoke); error-message pass; README with setup instructions (Docker, Azure env vars, example commands).
    *Verify: full test suite green locally and in CI.*
+
+9. **M8 — Web interface** (after the PRD, 2026-12-21): `serve` in the same crate (`src/web/`), server-rendered with axum 0.8, askama templates and a baked-in htmx 2. Built in five steps: G0 moved what the commands do into `app.rs` with no change in behaviour, so the CLI and the server share it; G1 the `serve` skeleton; G2 asking (`POST /ask`, htmx fragment or full page, everything escaped); G3 `--docs-dir` and links that open the cited page; G4 the status page; G5 the ask time limit, request logs and the README section. Then **Add manuals** (`feat/web-upload`): `GET/POST /upload` saves PDFs into `--docs-dir` and ingests them with `App::ingest` (no recreate), waiting for the result rather than showing live progress, which would need progress reporting from `ingest::run`.
+   *Tests: views and routes without Docker (`Router::oneshot`), the escaping of model and PDF text, path traversal under `/docs`, web routes against Qdrant and a mock Azure, and the real binary over HTTP.*
 
 Explicitly deferred past M7 (don't build unless raised later): colored terminal output, progress bars, payload filtering by source document, streaming chat responses, automatic embedding-dimension detection. Ingest streaming and remote document sources are deferred too, but they are planned rather than optional: see the roadmap below.
 

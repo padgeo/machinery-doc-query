@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use crate::{
     ai::schema::StructuredAnswer,
     chunk::RetrievedChunk,
-    warnings::{carries, find_warnings},
+    warnings::{carries, find_whole_warnings},
 };
 
 /// A page of a document that an answer cites.
@@ -38,6 +38,11 @@ pub enum Answer {
     Unable { reason: String },
 }
 
+pub struct CitedAnswerStep {
+    answer_step: AnswerStep,
+    cited: Vec<usize>,
+}
+
 const FALLBACK_REASON: &str = "No reason given.";
 const NO_STEPS_REASON: &str = "No steps given.";
 
@@ -64,9 +69,7 @@ pub fn check_citations(answer: StructuredAnswer, passages: &[RetrievedChunk]) ->
     }
 
     let mut sources: Vec<Source> = Vec::new();
-    let mut steps = Vec::new();
-    // For each step, the passages it cites (by position, each once), in the order of `steps`.
-    let mut cited = Vec::new();
+    let mut cited_steps: Vec<CitedAnswerStep> = Vec::new();
 
     for step in answer.steps {
         let mut labels = Vec::new();
@@ -95,18 +98,25 @@ pub fn check_citations(answer: StructuredAnswer, passages: &[RetrievedChunk]) ->
         }
         labels.sort_unstable();
         labels.dedup();
-        cited.push(positions);
-        steps.push(AnswerStep {
+        let answer_step = AnswerStep {
             instruction: step.instruction,
             warnings: step.warnings,
             sources: labels,
+        };
+
+        cited_steps.push(CitedAnswerStep {
+            answer_step,
+            cited: positions,
         });
     }
     // The citations are settled, so the warnings of the cited passages can be checked.
-    add_missing_warnings(&mut steps, &cited, passages);
+    add_missing_warnings(&mut cited_steps, passages);
     Answer::Steps {
         summary: answer.summary,
-        steps,
+        steps: cited_steps
+            .into_iter()
+            .map(|step| step.answer_step)
+            .collect(),
         sources,
     }
 }
@@ -119,40 +129,42 @@ fn passage_for(number: i64, passages: &[RetrievedChunk]) -> Option<usize> {
 
 /// Every warning of a cited passage has to be under a step that cites the passage. When none
 /// of those steps carries it, it goes to the first of them.
-fn add_missing_warnings(
-    steps: &mut [AnswerStep],
-    cited: &[Vec<usize>],
-    passages: &[RetrievedChunk],
-) {
+fn add_missing_warnings(cited_steps: &mut [CitedAnswerStep], passages: &[RetrievedChunk]) {
     // The passages that are cited, each once, in the order they are first cited. That is the
     // order of the sources, and it decides the order the added warnings come out in.
     let mut in_order_of_citation: Vec<usize> = Vec::new();
-    for &position in cited.iter().flatten() {
+    for &position in cited_steps.iter().flat_map(|step| &step.cited) {
         if !in_order_of_citation.contains(&position) {
             in_order_of_citation.push(position);
         }
     }
 
     for position in in_order_of_citation {
-        // The steps that cite this passage, as indexes into `steps`. Only they can carry its
-        // warnings, and the first of them gets the ones that are missing. The list is never
-        // empty: the passage is here because some step cites it.
-        let citing: Vec<usize> = (0..steps.len())
-            .filter(|&step| cited[step].contains(&position))
-            .collect();
-        for found in find_warnings(&passages[position].chunk.text) {
-            // Does one of those steps already carry this warning? The warnings are read as they
-            // are now, so one that was just added counts, and a warning that stands in two
-            // overlapping passages is added once. Indexes and not references keep the borrow
-            // checker quiet: this read is over before the `push` below changes `steps`.
-            let carried = citing.iter().any(|&step| {
-                steps[step]
-                    .warnings
-                    .iter()
-                    .any(|warning| carries(warning, &found))
-            });
-            if !carried {
-                steps[citing[0]].warnings.push(found);
+        let passage = &passages[position].chunk;
+        // The passage that follows this one on the page, if it was retrieved too. It has the
+        // rest of a warning that this one cuts off.
+        let next = passages.iter().map(|other| &other.chunk).find(|other| {
+            other.source_file == passage.source_file
+                && other.page_number == passage.page_number
+                && other.chunk_index == passage.chunk_index + 1
+        });
+        for found in find_whole_warnings(&passage.text, next.map(|next| next.text.as_str())) {
+            // Only a step that cites the passage can carry its warnings. The warnings are read as
+            // they are now, so one that was just added counts, and a warning that stands in two
+            // overlapping passages is added once.
+            let carried = cited_steps
+                .iter()
+                .filter(|step| step.cited.contains(&position))
+                .flat_map(|step| &step.answer_step.warnings)
+                .any(|warning| carries(warning, &found));
+            // The first of those steps gets a warning that is missing. There always is one: the
+            // passage is here because some step cites it.
+            if !carried
+                && let Some(first) = cited_steps
+                    .iter_mut()
+                    .find(|step| step.cited.contains(&position))
+            {
+                first.answer_step.warnings.push(found);
             }
         }
     }
@@ -706,6 +718,86 @@ mod tests {
         let (steps, _) = checked(steps, &passages);
 
         assert_eq!(steps[0].warnings, vec!["WARNING: Hot."]);
+    }
+
+    // A passage of page 1 of a.pdf, at this place among the passages of the file.
+    fn passage_at(chunk_index: usize, text: &str) -> RetrievedChunk {
+        let mut passage = passage_with("a.pdf", 1, text);
+        passage.chunk.chunk_index = chunk_index;
+        passage
+    }
+
+    // Passages are cut to a size, so one can end inside a warning: here at a decimal point. The
+    // passage that follows begins with the end of this one.
+    #[rstest]
+    #[case::the_cut_one_first(&[1, 2])]
+    #[case::the_whole_one_first(&[2, 1])]
+    fn a_warning_that_a_passage_cuts_off_is_not_added_beside_the_whole_one(
+        #[case] numbers: &[i64],
+    ) {
+        let passages = [
+            passage_at(0, "1. Start the pump.\nWARNING: Keep below 5"),
+            passage_at(1, "WARNING: Keep below 5.5 bar.\n2. Stop the pump."),
+        ];
+        let steps = vec![model_step(
+            "Start the pump.",
+            &["WARNING: Keep below 5.5 bar."],
+            numbers,
+        )];
+
+        let (steps, _) = checked(steps, &passages);
+
+        assert_eq!(steps[0].warnings, vec!["WARNING: Keep below 5.5 bar."]);
+    }
+
+    #[test]
+    fn a_cut_off_warning_is_added_whole_even_when_only_the_cut_passage_is_cited() {
+        let passages = [
+            passage_at(0, "1. Start the pump.\nWARNING: Keep below 5"),
+            passage_at(1, "WARNING: Keep below 5.5 bar.\n2. Stop the pump."),
+        ];
+        let steps = vec![model_step("Start the pump.", &[], &[1])];
+
+        let (steps, _) = checked(steps, &passages);
+
+        assert_eq!(steps[0].warnings, vec!["WARNING: Keep below 5.5 bar."]);
+    }
+
+    // Warnings often start the same. The cut one is completed with what follows it, and not
+    // with another warning that starts like it.
+    #[test]
+    fn a_cut_off_warning_is_not_mistaken_for_one_that_begins_the_same() {
+        let passages = [
+            passage_at(0, "WARNING: Do not open the cover.\nWARNING: Do not"),
+            passage_at(
+                1,
+                "WARNING: Do not open the cover.\nWARNING: Do not touch the blade.",
+            ),
+        ];
+        let steps = vec![model_step("Start the pump.", &[], &[1])];
+
+        let (steps, _) = checked(steps, &passages);
+
+        assert_eq!(
+            steps[0].warnings,
+            vec![
+                "WARNING: Do not open the cover.",
+                "WARNING: Do not touch the blade."
+            ]
+        );
+    }
+
+    // A passage never runs over to the next page, so another page cannot hold the rest.
+    #[test]
+    fn a_warning_is_not_completed_from_another_page() {
+        let mut next = passage_at(1, "WARNING: Keep below 5.5 bar.");
+        next.chunk.page_number = 2;
+        let passages = [passage_at(0, "WARNING: Keep below 5"), next];
+        let steps = vec![model_step("Start the pump.", &[], &[1])];
+
+        let (steps, _) = checked(steps, &passages);
+
+        assert_eq!(steps[0].warnings, vec!["WARNING: Keep below 5"]);
     }
 
     // A step with no valid source cites nothing, so no passage is its own.

@@ -12,10 +12,9 @@ use async_openai::{
     },
 };
 use serde_json::Value;
-use tokio::time::{error::Elapsed, timeout};
 
 use crate::ai::{
-    azure_provider::DEFAULT_REQUEST_TIMEOUT,
+    azure_provider::{DEFAULT_REQUEST_TIMEOUT, client, http_client},
     prompt::Prompt,
     provider::{ChatProvider, ProviderError},
     retry::{RetryPolicy, retry},
@@ -23,8 +22,8 @@ use crate::ai::{
 
 #[derive(Debug, thiserror::Error)]
 enum RequestError {
-    #[error("request timed out: {0}")]
-    Timeout(Elapsed),
+    #[error("request timed out: no answer within {0:?}")]
+    Timeout(Duration),
     #[error("{0}")]
     Api(OpenAIError),
 }
@@ -45,7 +44,7 @@ impl AzureChatProvider {
             .with_api_version(api_version)
             .with_deployment_id(&deployment);
         Self {
-            client: Client::with_config(Box::new(config)),
+            client: client(config),
             deployment,
             retry_policy: RetryPolicy::default(),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
@@ -58,7 +57,7 @@ impl AzureChatProvider {
             .with_api_base(base_url.trim_end_matches('/'))
             .with_api_key("local"); // ignored by llama.cpp, and stops OPENAI_API_KEY being sent
         Self {
-            client: Client::with_config(Box::new(config)),
+            client: client(config),
             deployment,
             retry_policy: RetryPolicy::default(),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
@@ -75,6 +74,7 @@ impl AzureChatProvider {
 
     /// Replaces how long one request may take before it counts as timed out.
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.client = self.client.with_http_client(http_client(timeout));
         self.request_timeout = timeout;
         self
     }
@@ -86,7 +86,7 @@ impl AzureChatProvider {
         schema: &Value,
     ) -> Result<CreateChatCompletionResponse, OpenAIError> {
         let messages: Vec<ChatCompletionRequestMessage> = vec![
-            ChatCompletionRequestSystemMessage::from(prompt.system.as_str()).into(),
+            ChatCompletionRequestSystemMessage::from(prompt.system).into(),
             ChatCompletionRequestUserMessage::from(prompt.user.as_str()).into(),
         ];
 
@@ -157,13 +157,14 @@ impl AzureChatProvider {
         schema_name: &str,
         schema: &Value,
     ) -> Result<CreateChatCompletionResponse, RequestError> {
-        timeout(
-            self.request_timeout,
-            self.request_once(prompt, schema_name, schema),
-        )
-        .await
-        .map_err(RequestError::Timeout)?
-        .map_err(RequestError::Api)
+        self.request_once(prompt, schema_name, schema)
+            .await
+            .map_err(|error| match error {
+                Reqwest(why) if why.is_timeout() && !why.is_connect() => {
+                    RequestError::Timeout(self.request_timeout)
+                }
+                other => RequestError::Api(other),
+            })
     }
 
     fn is_transient(e: &RequestError) -> bool {
@@ -232,7 +233,7 @@ mod tests {
 
     fn prompt() -> Prompt {
         Prompt {
-            system: "SYSTEM RULES".to_string(),
+            system: "SYSTEM RULES",
             user: "USER MESSAGE".to_string(),
         }
     }

@@ -1,7 +1,7 @@
 //! The `doctor` command: checks the settings, Qdrant and the models one by one and says what
 //! to fix. Each check stands on its own, so one failure never hides another.
 
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout};
 
 use crate::{
     ai::{
@@ -15,9 +15,9 @@ use crate::{
 };
 use std::time::Duration;
 
-/// How long one request to Azure OpenAI may take when `doctor` makes it. `doctor` answers "is
-/// my setup right?", so it asks once and gives up after this long, however long the other
-/// commands are willing to wait.
+/// How long `doctor` waits for Azure OpenAI. `doctor` answers "is my setup right?", so it makes
+/// no retries of its own and gives up after this long, however long the other commands are
+/// willing to wait. The Azure library still retries rate limits and server errors in that time.
 pub const AZURE_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The same for the local server. It is longer because the server may have to load a model
@@ -27,11 +27,22 @@ pub const LOCAL_CHECK_TIMEOUT: Duration = Duration::from_secs(90);
 /// The timeout `doctor` gives each request to a model: the one that was set with
 /// `--request-timeout-secs`, but never more than the provider's limit above.
 pub fn check_timeout(kind: &ProviderKind, configured: Duration) -> Duration {
-    let limit = match kind {
+    configured.min(check_limit(kind))
+}
+
+// The longest `doctor` waits for one check of a model, retries of the library included.
+fn check_limit(kind: &ProviderKind) -> Duration {
+    match kind {
         ProviderKind::Local => LOCAL_CHECK_TIMEOUT,
         ProviderKind::Azure | ProviderKind::Hash => AZURE_CHECK_TIMEOUT,
-    };
-    configured.min(limit)
+    }
+}
+
+// The error of a check that `doctor` stopped waiting for. The library can wait for as long as
+// the server asks before it tries again, which the limit on one request does not cover.
+fn gave_up(limit: Duration) -> ProviderError {
+    let seconds = limit.as_secs();
+    ProviderError::RequestFailed(format!("no answer within {seconds} s"))
 }
 
 /// Why the Embeddings check is not run with the hash provider.
@@ -389,6 +400,9 @@ pub fn check_settings(found: &[ConfigError], provider: &ProviderKind) -> Vec<Che
 ///   `the collection "<name>" holds vectors of <actual> numbers, but EMBEDDING_DIMENSIONS is
 ///   <expected>`, hint `set EMBEDDING_DIMENSIONS=<actual>, or ingest again with
 ///   --recreate-collection to rebuild it with <expected>`.
+/// - It does not hold one plain vector per point, so another program made it: `Fail`, `the
+///   collection "<name>" has no plain vector, so it cannot be used`, hint `ingest again with
+///   --recreate-collection to rebuild it`.
 /// - It exists and is empty: `Warn`, `reachable at <url>; the collection "<name>" is empty`,
 ///   hint `run `machinery-doc-query ingest --input-dir <folder>``.
 /// - It holds passages: `Ok`, `reachable at <url>; the collection "<name>" holds 3 passages`
@@ -444,6 +458,11 @@ pub async fn check_qdrant(config: &AppConfig) -> Check {
             Some(&format!(
                 "set EMBEDDING_DIMENSIONS={actual}, or ingest again with --recreate-collection to rebuild it with {expected}"
             )),
+        ),
+        Err(QdrantStoreError::NoPlainVector(_)) => check(
+            Status::Fail,
+            format!("the collection \"{collection}\" has no plain vector, so it cannot be used"),
+            Some("ingest again with --recreate-collection to rebuild it"),
         ),
         Err(other) => check(
             Status::Fail,
@@ -508,8 +527,10 @@ pub async fn check_embeddings<P: EmbeddingProvider>(
     let noun = words.noun;
 
     let started = Instant::now();
+    let limit = check_limit(kind);
     // One short text, once: with Azure every request costs money.
-    match provider.embed(&["connection test"]).await {
+    let answer = timeout(limit, provider.embed(&["connection test"])).await;
+    match answer.unwrap_or_else(|_| Err(gave_up(limit))) {
         Ok(vectors) => match vectors.first() {
             Some(vector) => check(
                 Status::Ok,
@@ -575,7 +596,10 @@ pub async fn check_chat<C: ChatProvider>(chat: &C, deployment: &str, kind: &Prov
         &[],
     );
     let started = Instant::now();
-    match chat.complete(&prompt, SCHEMA_NAME, &answer_schema()).await {
+    let schema = answer_schema();
+    let limit = check_limit(kind);
+    let answer = timeout(limit, chat.complete(&prompt, SCHEMA_NAME, &schema)).await;
+    match answer.unwrap_or_else(|_| Err(gave_up(limit))) {
         Ok(reply) => match parse_answer(&reply) {
             Ok(_) => check(
                 Status::Ok,

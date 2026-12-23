@@ -7,16 +7,17 @@
 
 mod common;
 
-use std::{
-    future::Future,
-    path::{Path, PathBuf},
-    task::{Context, Poll, Waker},
-};
+use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
-use common::{client, qdrant_url};
+use common::{
+    azure::{
+        API_KEY, API_VERSION, CHAT_PATH, HASH_SIZE, HashEmbeddings, azure, azure_rejects,
+        model_refuses, model_says,
+    },
+    client, qdrant_url,
+};
 use machinery_doc_query::{
-    ai::{hash_provider::HashProvider, provider::EmbeddingProvider},
     chunk::{PAGE_KEY, SOURCE_KEY, TEXT_KEY},
     vector_store::qdrant::QdrantStore,
 };
@@ -25,116 +26,12 @@ use qdrant_client::qdrant::ScrollPointsBuilder;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use wiremock::{
-    Mock, MockServer, Request, Respond, ResponseTemplate,
-    matchers::{header, method, path, query_param},
+    Mock, MockServer, Request, ResponseTemplate,
+    matchers::{method, path},
 };
-
-// Size of the vectors the hash provider makes in these tests.
-const HASH_SIZE: u16 = 8;
-const API_KEY: &str = "test-key";
-const API_VERSION: &str = "2024-08-01-preview";
-const EMBEDDINGS_PATH: &str = "/openai/deployments/emb-e2e/embeddings";
-const CHAT_PATH: &str = "/openai/deployments/chat-e2e/chat/completions";
 
 fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdfs")
-}
-
-// ---- the mock Azure ----
-
-// The vectors of the hash provider. It never waits for anything, so one poll is enough, and
-// a mock cannot block on a future anyway.
-fn embed_now(texts: &[&str]) -> Vec<Vec<f32>> {
-    let provider = HashProvider {
-        dimensions: HASH_SIZE,
-    };
-    let mut embedding = std::pin::pin!(provider.embed(texts));
-    match embedding
-        .as_mut()
-        .poll(&mut Context::from_waker(Waker::noop()))
-    {
-        Poll::Ready(vectors) => vectors.expect("the hash provider cannot fail"),
-        Poll::Pending => unreachable!("the hash provider does not wait for anything"),
-    }
-}
-
-// The embeddings API: one vector per input text, from the hash provider.
-struct HashEmbeddings;
-
-impl Respond for HashEmbeddings {
-    fn respond(&self, request: &Request) -> ResponseTemplate {
-        let body: Value = request.body_json().expect("the request body is JSON");
-        let texts: Vec<&str> = match &body["input"] {
-            Value::String(text) => vec![text.as_str()],
-            Value::Array(texts) => texts
-                .iter()
-                .map(|text| text.as_str().expect("an input is a text"))
-                .collect::<Vec<_>>(),
-            other => panic!("unexpected input: {other}"),
-        };
-        let data: Vec<Value> = embed_now(&texts)
-            .into_iter()
-            .enumerate()
-            .map(|(index, embedding)| {
-                json!({"object": "embedding", "index": index, "embedding": embedding})
-            })
-            .collect();
-        ResponseTemplate::new(200).set_body_json(json!({
-            "object": "list",
-            "model": "text-embedding-3-small",
-            "data": data,
-            "usage": {"prompt_tokens": 1, "total_tokens": 1}
-        }))
-    }
-}
-
-// A chat completion with every field the client insists on. `message` is the part that varies.
-fn completion(message: Value) -> ResponseTemplate {
-    ResponseTemplate::new(200).set_body_json(json!({
-        "id": "chatcmpl-e2e",
-        "object": "chat.completion",
-        "created": 1_700_000_000_u32,
-        "model": "gpt-4o-2024-08-06",
-        "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
-        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
-    }))
-}
-
-// The model follows the schema: its `content` is the answer, as JSON text.
-fn model_says(answer: &Value) -> ResponseTemplate {
-    completion(json!({"role": "assistant", "content": answer.to_string()}))
-}
-
-fn model_refuses(why: &str) -> ResponseTemplate {
-    completion(json!({"role": "assistant", "content": null, "refusal": why}))
-}
-
-fn azure_rejects(status: u16, code: &str, message: &str) -> ResponseTemplate {
-    ResponseTemplate::new(status)
-        .set_body_json(json!({"error": {"code": code, "message": message}}))
-}
-
-// The mock Azure: the embeddings come from the hash provider and every chat request gets
-// `chat` as its answer. `chat_requests` is how many of them the test expects. It is checked
-// when the server is dropped at the end of the test, so 0 means "never asked".
-async fn azure(chat: ResponseTemplate, chat_requests: u64) -> MockServer {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path(EMBEDDINGS_PATH))
-        .and(query_param("api-version", API_VERSION))
-        .and(header("api-key", API_KEY))
-        .respond_with(HashEmbeddings)
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path(CHAT_PATH))
-        .and(query_param("api-version", API_VERSION))
-        .and(header("api-key", API_KEY))
-        .respond_with(chat)
-        .expect(chat_requests)
-        .mount(&server)
-        .await;
-    server
 }
 
 // ---- the binary, and what is stored ----

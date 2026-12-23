@@ -7,6 +7,8 @@
 const WARNING_LABELS: [&str; 3] = ["WARNING", "CAUTION", "DANGER"];
 // The marks that start an item of a bulleted list.
 const BULLETS: [&str; 3] = ["-", "*", "•"];
+// A shared piece of text shorter than this can be chance, and not where two passages overlap.
+const SHORTEST_OVERLAP: usize = 16;
 
 /// The warnings in the text of a passage, each as one line of text, in the order they stand.
 ///
@@ -14,15 +16,20 @@ const BULLETS: [&str; 3] = ["-", "*", "•"];
 /// either written in capitals (`WARNING`, `DANGER!`) or followed by a colon (`Warning:`). It
 /// runs to the end of its paragraph: it stops at a blank line, at the next warning and at a
 /// line that starts a list item (a number followed by a dot or a bracket, or `-`, `*` or `•`,
-/// and then a space). Its lines are joined with single spaces, and nothing else in its text is
-/// changed.
+/// and then a space). A warning that introduces a list, with a colon or as a label on a line of
+/// its own, also takes the items of that list. Its lines are joined with single spaces, and
+/// nothing else in its text is changed.
 pub fn find_warnings(text: &str) -> Vec<String> {
     // One entry per warning, holding the lines that belong to it. They are joined into one line
     // at the end, when it is known where each warning stops.
     let mut warnings: Vec<Vec<&str>> = Vec::new();
-    // Whether the last warning still takes the lines that follow it. It is open from its label
-    // until a blank line, a list item or the next warning ends it.
+    // Whether the last warning still takes the lines that follow it.
     let mut open = false;
+    // Whether a blank line came after the last line the warning took.
+    let mut gap = false;
+    // The list the warning introduces, once it has an item: `true` for bullets.
+    let mut list: Option<bool> = None;
+
     // Lines are trimmed first: a PDF indents them, and a Windows file ends them with \r\n.
     // A line that belongs to no warning matches none of the branches and is skipped.
     for line in text.lines().map(str::trim) {
@@ -30,18 +37,38 @@ pub fn find_warnings(text: &str) -> Vec<String> {
             // A label starts a new warning. That ends the one before it, because the new one
             // goes last and only the last can be open.
             warnings.push(vec![line]);
-            open = true;
-        } else if line.is_empty() || starts_a_list_item(line) {
-            // A blank line or a list item ends the warning: what follows is not part of it.
-            open = false;
+            (open, gap, list) = (true, false, None);
+        } else if line.is_empty() {
+            gap = true;
         } else if open && let Some(last) = warnings.last_mut() {
-            // Any other line right after a warning continues it. A PDF cuts its lines where the
-            // page ends, not where the sentence does, and a label can stand alone on a line.
-            last.push(line);
+            if starts_a_list_item(line) {
+                // An item belongs to the warning only if the warning introduced its list. A
+                // list of another kind, such as numbered steps after bullets, is not part of it.
+                let bulleted = BULLETS.iter().any(|bullet| line.starts_with(bullet));
+                let introduced =
+                    list.is_none() && last.last().is_some_and(|l| introduces_a_list(l));
+                open = introduced || list == Some(bulleted);
+                list = Some(bulleted);
+            } else {
+                // After a blank line, any other text is a new paragraph. Without one it goes on
+                // with the warning: a PDF cuts its lines where the page ends, not where the
+                // sentence does, and a label can stand alone on a line.
+                open = !gap;
+            }
+            if open {
+                last.push(line);
+                gap = false;
+            }
         }
     }
     // A warning that ran over several lines becomes one line of text.
     warnings.iter().map(|lines| lines.join(" ")).collect()
+}
+
+/// Whether a list that follows `line` belongs to it: it ends with a colon, or it is a label on
+/// its own.
+fn introduces_a_list(line: &str) -> bool {
+    line.ends_with(':') || WARNING_LABELS.contains(&line.trim_end_matches('!'))
 }
 
 /// Whether `line` starts a warning: it begins with one of the labels, as a whole word, and the
@@ -91,21 +118,70 @@ fn starts_a_list_item(line: &str) -> bool {
 }
 
 /// Whether `warning`, as a step has it, carries `found`, a warning found in a passage with
-/// `find_warnings`: it has the same words, whatever the case, the spacing between the words or
-/// the full stop at the end of `found`. Other text around them does not matter, so a step can
-/// hold several warnings in one.
+/// `find_warnings`: it has the same words, and they end where a sentence ends. Spacing, most
+/// differences in case and the mark that ends `found` do not matter. Other sentences around it
+/// do not matter either, so a step can hold several warnings in one.
 pub fn carries(warning: &str, found: &str) -> bool {
+    let warning = words(warning);
     let found = words(found);
-    words(warning).contains(found.trim_end_matches('.'))
+    let found = found.trim_end_matches(['.', '!', ';']);
+    warning
+        .match_indices(found)
+        .any(|(start, _)| ends_a_sentence(&warning[start + found.len()..]))
 }
 
-/// The words of a text, in lower case and separated by single spaces, so that two texts that
-/// differ only in case or in spacing come out equal.
+/// Whether `rest`, what follows a copy, leaves its meaning alone: it is empty, or it first ends
+/// the sentence. "0 bar" after "below 5" does not, and neither does "only when cold".
+fn ends_a_sentence(rest: &str) -> bool {
+    match rest.strip_prefix(['.', '!', ';']) {
+        Some(after) => after.is_empty() || after.starts_with(' '),
+        None => rest.is_empty(),
+    }
+}
+
+/// The warnings of `passage`, as `find_warnings` gives them, but whole. A passage can end in
+/// the middle of a warning, as in "below 5" for "below 5.5 bar". `next`, the passage that
+/// follows it on the page, begins with the end of this one and goes on, so it has the rest.
+pub fn find_whole_warnings(passage: &str, next: Option<&str>) -> Vec<String> {
+    let mut warnings = find_warnings(passage);
+    let Some(next) = next else {
+        return warnings;
+    };
+    // The longest end of `passage` that `next` begins with is the text the two share.
+    let shared = passage
+        .char_indices()
+        .map(|(start, _)| &passage[start..])
+        .find(|end| next.starts_with(end))
+        .map_or(0, str::len);
+    // Sharing nothing means they were cut with no overlap, so that `next` just goes on. After a
+    // match of only a few bytes it is not known where to join, and a guess could make up text.
+    if shared == 0 || shared >= SHORTEST_OVERLAP {
+        // Joined, the two give the warnings of `passage` first, now to their end.
+        let count = warnings.len();
+        warnings = find_warnings(&[passage, &next[shared..]].concat());
+        warnings.truncate(count);
+    }
+    warnings
+}
+
+/// The words of a text, separated by single spaces and in lower case. A word with a capital
+/// inside it keeps its case, because there the case can carry the meaning: mW is not MW.
 fn words(text: &str) -> String {
     text.split_whitespace()
+        .map(|word| {
+            let capital_inside = word
+                .chars()
+                .skip_while(|c| !c.is_alphabetic())
+                .skip(1)
+                .any(char::is_uppercase);
+            if capital_inside && word.chars().any(char::is_lowercase) {
+                word.to_owned()
+            } else {
+                word.to_lowercase()
+            }
+        })
         .collect::<Vec<_>>()
         .join(" ")
-        .to_lowercase()
 }
 
 #[cfg(test)]
@@ -278,6 +354,98 @@ mod tests {
 
         assert!(carries(warning, "WARNING: Hot."));
         assert!(carries(warning, "CAUTION: Heavy."));
+    }
+
+    // What a copy must not change: a number, a condition, and the size of a unit.
+    #[rstest]
+    #[case::ten_times_the_number("WARNING: Keep below 5.", "WARNING: Keep below 50.")]
+    #[case::a_decimal("WARNING: Keep below 5.", "WARNING: Keep below 5.5 bar.")]
+    #[case::an_added_condition("WARNING: Keep below 5.", "WARNING: Keep below 5 only when cold.")]
+    #[case::milliwatt_as_megawatt("WARNING: Max 5 mW.", "WARNING: Max 5 MW.")]
+    #[case::megawatt_as_milliwatt("WARNING: MAX 5 MW.", "Warning: max 5 mW.")]
+    fn a_copy_that_changes_the_meaning_is_not_carried(#[case] found: &str, #[case] warning: &str) {
+        assert!(!carries(warning, found));
+    }
+
+    #[rstest]
+    #[case::the_same_unit("WARNING: Max 5 mW.", "Warning: max 5 mW")]
+    #[case::a_manual_in_capitals("WARNING: DO NOT EXCEED 5 MW.", "Warning: Do not exceed 5 MW.")]
+    #[case::another_end_mark("DANGER: High voltage!", "DANGER: High voltage. Isolate first.")]
+    #[case::in_brackets("WARNING: Hot (See section 4).", "WARNING: Hot (see section 4).")]
+    fn a_copy_that_keeps_the_meaning_is_carried(#[case] found: &str, #[case] warning: &str) {
+        assert!(carries(warning, found));
+    }
+
+    // ---- a list under a warning ----
+
+    #[rstest]
+    #[case::one_line_after_another(
+        "WARNING: Before starting:\n- Check this first\n- Check this next"
+    )]
+    // A PDF with space between the lines comes out with blank lines between them.
+    #[case::spaced_out("WARNING: Before starting:\n\n- Check this first\n\n- Check this next")]
+    #[case::then_numbered_steps(
+        "WARNING: Before starting:\n- Check this first\n- Check this next\n1. Open the valve."
+    )]
+    #[case::then_a_paragraph(
+        "WARNING: Before starting:\n- Check this first\n- Check this next\n\nOpen the valve."
+    )]
+    fn a_list_that_a_warning_introduces_is_part_of_it(#[case] text: &str) {
+        assert_eq!(
+            find_warnings(text),
+            vec!["WARNING: Before starting: - Check this first - Check this next"]
+        );
+    }
+
+    #[test]
+    fn a_label_on_its_own_introduces_a_list_too() {
+        let text = "WARNING\n- Hot surface.\n- Heavy part.";
+
+        assert_eq!(
+            find_warnings(text),
+            vec!["WARNING - Hot surface. - Heavy part."]
+        );
+    }
+
+    // ---- a warning that its passage cuts off ----
+
+    #[test]
+    fn a_cut_off_warning_is_completed_from_the_passage_that_follows() {
+        let passage = "1. Start the pump.\nWARNING: Keep the pressure below 5";
+        // What the two share does not have to hold the whole warning: its label is not in it.
+        let next = "the pressure below 5.5 bar.\n2. Stop the pump.";
+
+        assert_eq!(
+            find_whole_warnings(passage, Some(next)),
+            vec!["WARNING: Keep the pressure below 5.5 bar."]
+        );
+    }
+
+    #[test]
+    fn a_warning_that_only_the_next_passage_has_is_not_taken() {
+        let passage = "WARNING: Hot surface.\nThe unit is heavy.";
+        let next = "The unit is heavy.\nCAUTION: Sharp edges.";
+
+        assert_eq!(
+            find_whole_warnings(passage, Some(next)),
+            vec!["WARNING: Hot surface. The unit is heavy."]
+        );
+    }
+
+    // With no overlap the next passage starts exactly where this one stops.
+    #[test]
+    fn passages_cut_with_no_overlap_are_joined_as_they_are() {
+        let found = find_whole_warnings("WARNING: Keep below 5", Some(".5 bar.\n2. Stop."));
+
+        assert_eq!(found, vec!["WARNING: Keep below 5.5 bar."]);
+    }
+
+    // A short match can be chance, and joining there could make up a warning.
+    #[test]
+    fn a_match_of_a_few_bytes_is_not_taken_for_an_overlap() {
+        let found = find_whole_warnings("WARNING: Keep below 5", Some("5 bolts hold the cover."));
+
+        assert_eq!(found, vec!["WARNING: Keep below 5"]);
     }
 
     #[rstest]

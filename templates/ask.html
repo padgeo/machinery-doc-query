@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+
+{% block content %}
+<h1>Machinery manuals</h1>
+<p class="lead">Ask how to do something. The answer lists the steps, the warnings for each step and the pages they come from.</p>
+
+<form method="post" action="/ask" hx-post="/ask" hx-target="#answer" hx-indicator="#thinking">
+  <input type="text" name="question" value="{{ question }}" placeholder="How do I drain the boiler?" required autofocus>
+  <label><input type="checkbox" name="retrieval_only" value="true"{% if retrieval_only %} checked{% endif %}> Passages only</label>
+  <button type="submit">Ask</button>
+  <span id="thinking">Looking it up…</span>
+</form>
+
+<div id="answer">
+{%- if let Some(view) = answer %}
+{% include "_answer.html" %}
+{%- endif %}
+</div>
+{% endblock %}

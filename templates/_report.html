@@ -1,0 +1,15 @@
+{#- The doctor report. The messages can hold what a server answered: askama escapes them, and
+    they must never get |safe. -#}
+<table class="report">
+  {% for check in report.checks %}
+  <tr>
+    <th>{{ check.name }}</th>
+    <td><span class="badge {{ check.class }}">{{ check.label }}</span></td>
+    <td>
+      {{ check.message }}
+      {% if let Some(hint) = check.hint %}<div class="hint">{{ hint }}</div>{% endif %}
+    </td>
+  </tr>
+  {% endfor %}
+</table>
+<p class="summary{% if report.failed %} failed{% endif %}">{{ report.summary }}</p>

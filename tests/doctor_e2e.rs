@@ -11,7 +11,7 @@ use std::{
 };
 
 use assert_cmd::{Command, assert::Assert};
-use common::qdrant_url;
+use common::{client, qdrant_url};
 use machinery_doc_query::{
     chunk::Chunk,
     cli::{ConnectionArgs, ProviderKind},
@@ -20,6 +20,9 @@ use machinery_doc_query::{
     vector_store::qdrant::QdrantStore,
 };
 use predicates::prelude::*;
+use qdrant_client::qdrant::{
+    CreateCollectionBuilder, Distance, VectorParamsBuilder, VectorsConfigBuilder,
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use wiremock::{
@@ -439,6 +442,27 @@ async fn a_slow_azure_times_out_and_is_asked_once() {
     );
 }
 
+// Azure can ask a client to wait before it tries again. doctor does not wait that long.
+#[tokio::test]
+async fn doctor_does_not_wait_as_long_as_azure_asks_it_to() {
+    let folder = tempfile::tempdir().unwrap();
+    let busy = ResponseTemplate::new(429)
+        .insert_header("retry-after", "60")
+        .set_body_json(json!({"error": {"message": "slow down", "type": "requests"}}));
+    let azure = azure(busy, chat_answering(&a_valid_answer())).await;
+    let started = std::time::Instant::now();
+
+    let assert = with_azure(&folder, &azure, NO_QDRANT, "doctor_busy")
+        .arg("doctor")
+        .assert()
+        .code(1);
+
+    assert!(started.elapsed() < Duration::from_secs(30));
+    let stdout = stdout_of(&assert);
+    let line = line_of(&stdout, "Embeddings");
+    assert!(line.contains("no answer within 10 s"), "{stdout}");
+}
+
 // ---- the local provider (no Docker needed: Qdrant is down in these) ----
 
 // The local server. Doctor has to ask each model once and no more, which is checked when the
@@ -833,4 +857,25 @@ async fn a_collection_name_qdrant_refuses_is_not_blamed_on_docker() {
         "got {:?}",
         check.hint
     );
+}
+
+// A collection with named vectors was made by another program: doctor says so and what to do.
+#[tokio::test]
+async fn a_collection_without_a_plain_vector_fails_with_a_hint() {
+    let mut named = VectorsConfigBuilder::default();
+    named.add_named_vector_params(
+        "text",
+        VectorParamsBuilder::new(u64::from(VECTOR_SIZE), Distance::Cosine),
+    );
+    client()
+        .create_collection(CreateCollectionBuilder::new("doctor_named").vectors_config(named))
+        .await
+        .unwrap();
+
+    let check = check_qdrant(&config_for("doctor_named")).await;
+
+    assert_eq!(check.status, Status::Fail, "{check:?}");
+    assert!(check.message.contains("has no plain vector"), "{check:?}");
+    let hint = check.hint.unwrap_or_default();
+    assert!(hint.contains("--recreate-collection"), "{hint}");
 }

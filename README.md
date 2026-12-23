@@ -1,6 +1,6 @@
 # machinery-doc-query
 
-Search machinery manuals in plain language. `ingest` reads a folder of PDFs into a local Qdrant database, and `query` answers a question with the steps of the procedure, the warnings that belong to each step and the pages they come from.
+Search machinery manuals in plain language. `ingest` reads a folder of PDFs into a local Qdrant database, and `query` answers a question with the steps of the procedure, the warnings that belong to each step and the pages they come from. `serve` does the same in a web page.
 
 ## Asking a question
 
@@ -45,7 +45,49 @@ The chat deployment is set with `--chat-deployment` (`AZURE_OPENAI_CHAT_DEPLOYME
 
 - The warning check finds a warning by its label at the start of a line: WARNING, CAUTION or DANGER, in capitals or followed by a colon. A label after a bullet or a number (`• WARNING:`), or in the middle of a line, is not seen, and neither are other labels such as NOTE.
 - A warning the model paraphrased counts as left out, so the manual's wording is added after it.
+- A passage can end in the middle of a warning. The rest is taken from the passage that follows it, but only if that one was retrieved too; otherwise the warning is shown cut off. It can also stay cut off with a very small `--chunk-size`, or a `--chunk-overlap` of 1 to 15.
 - A model can cite the wrong passage. The program drops numbers that point at no passage (a step left with none is marked `[no source]`), but it cannot tell whether a number that points at a passage is the right one.
+
+## Web interface
+
+`serve` starts a small web server with the same settings as `query`, and you ask in the browser:
+
+```bash
+machinery-doc-query serve --docs-dir ./manuals
+```
+
+Then open <http://127.0.0.1:3000>. The answer shows the steps with each warning in a box under its step, and the sources. With `--docs-dir` (the folder you ingested), every source is a link that opens the PDF at the cited page in a new tab. Tick **Passages only** to see what was retrieved instead of an answer. **Add manuals** takes PDFs from your computer and ingests them into the same collection, so you can ask about them straight away (see below). The **Status** page runs the `doctor` checks when you press **Run checks**; it never runs them on its own, because they send real requests to Azure. Stop the server with Ctrl-C.
+
+![The ask page with an answer: two steps, the warning of each step in a box under it, and the cited pages as links](docs/images/web-answer.png)
+
+*An example answer about the two test manuals in `tests/fixtures/pdfs`. A local stand-in for Azure wrote it, as in the tests, so you can see the layout; your answers come from your own chat deployment.*
+
+<details>
+<summary>Adding manuals, the passages only, and the status page</summary>
+
+![The Add manuals page after an upload: "Added 2 manuals" with their names, and a warning that a scanned PDF had no text and was not added](docs/images/web-upload.png)
+
+![The ask page with Passages only ticked: the three passages found, best first, each with its file, page and score as a link](docs/images/web-passages.png)
+
+![The status page after Run checks: Settings, Qdrant, Embeddings and Chat all OK, then "All checks passed."](docs/images/web-status.png)
+
+</details>
+
+| Option | What it does |
+|---|---|
+| `--bind ADDR:PORT` | Where to listen (default `127.0.0.1:3000`, this machine only). `127.0.0.1:0` picks a free port; the line `Listening on http://...` says which. |
+| `--docs-dir DIR` | The ingested folder. Its PDFs are served under `/docs/`, and only PDFs: a `.env` or other file in it stays private. Manuals added from the page are saved here too; without `--docs-dir` the **Add manuals** page only says how to turn it on. A folder that does not exist stops `serve` at startup. |
+| `--web-timeout-secs N` | How long a question may take before the page stops it and says so (default 90). A slow model would otherwise keep the page waiting through every retry. |
+
+- **There is no login.** Anyone who can open the page can ask questions, and with Azure every question costs tokens. Keep the default address, or put the server behind a reverse proxy with a login. `serve` prints a warning when `--bind` lets other machines in, such as `0.0.0.0:3000`.
+- **Adding manuals.** Choose one or more PDFs and press **Upload and add**; the page waits while they are read and embedded (a few seconds per manual, longer with Azure), then lists what was added. Each manual is ingested the way `ingest` does with its default chunking, added to the collection rather than rebuilding it. Only files that were ingested are saved in `--docs-dir`: a scan without text is named in a warning and not kept. If ingesting fails, nothing is kept and the page shows why.
+  - Only PDFs are taken, checked by name and by their first bytes, and a wrong file refuses the whole upload. Files are saved under their bare name, so a name like `../x.pdf` cannot land outside the folder.
+  - One upload holds at most 100 MB, and one runs at a time.
+  - A file with the name of one already there replaces it and is ingested again in place. If the new version has fewer passages than the old one, the old extra passages stay in Qdrant, as with `ingest`; run `ingest --recreate-collection` to clear them.
+  - With no login, anyone who can open the page can add manuals, and with Azure every upload costs tokens: one more reason to keep the default address.
+- **Settings are checked at startup.** A missing setting or a stopped Qdrant fails the same way it does for `query`, before anything listens. The server needs the chat deployment even if you only use **Passages only**.
+- **Logs.** `RUST_LOG=info` adds a line on stderr for every request, with its method, path, status and time. The questions themselves are not logged. A question that fails is logged at error level with its causes, and is shown in the page as well.
+- **No internet needed.** htmx 2.0.11 is built into the binary (`assets/htmx.min.js`), so the page makes no requests to anyone else. It also works without JavaScript: the whole page reloads with the answer instead.
 
 ## Scaling and roadmap
 

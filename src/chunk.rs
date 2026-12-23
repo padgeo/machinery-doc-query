@@ -18,6 +18,7 @@ pub enum RetrievedChunkError {
     InvalidNumber { field: &'static str, value: i64 },
 }
 
+#[derive(Debug, Clone, PartialEq)]
 pub struct Chunk {
     pub source_file: PathBuf, // relative
     pub page_number: usize,   // 1-indexed
@@ -40,6 +41,7 @@ impl Default for ChunkOptions {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
 pub struct RetrievedChunk {
     pub chunk: Chunk,
     pub score: f32,
@@ -93,10 +95,7 @@ impl TryFrom<ScoredPoint> for RetrievedChunk {
 
 pub fn chunk_pages(source_file: &Path, pages: &[&str], options: &ChunkOptions) -> Vec<Chunk> {
     let mut result: Vec<Chunk> = Vec::new();
-    let mut end = 0;
-    let mut cursor = 0;
     let mut chunk_idx = 0;
-    let mut cut_point = 0;
 
     pages.iter().enumerate().for_each(|(i, p)| {
         let page_n = i + 1;
@@ -105,16 +104,14 @@ pub fn chunk_pages(source_file: &Path, pages: &[&str], options: &ChunkOptions) -
         if p.trim().is_empty() {
             return;
         }
-        cursor = 0;
-        cut_point = 0;
-        end = 0;
+        let mut cursor = 0;
 
         while cursor < p.len() {
-            end = safe_boundary(p, cursor + options.chunk_size);
+            let end = p.floor_char_boundary(cursor + options.chunk_size);
 
             // A window that reaches the end of the page has nothing after it, so it takes
             // everything: looking for a break there would drop whatever follows the last one.
-            cut_point = if end == p.len() {
+            let mut cut_point = if end == p.len() {
                 end
             } else {
                 cursor + find_break(&p[cursor..end])
@@ -137,26 +134,10 @@ pub fn chunk_pages(source_file: &Path, pages: &[&str], options: &ChunkOptions) -
             }
             // The overlap is counted in bytes, so it can end inside a character (a ligature such as
             // 'ﬂ' takes three). Moving forward to the next boundary keeps the cursor moving forward.
-            cursor = next_boundary(p, cut_point.saturating_sub(options.overlap));
+            cursor = p.ceil_char_boundary(cut_point.saturating_sub(options.overlap));
         }
     });
     result
-}
-
-fn safe_boundary(s: &str, byte_idx: usize) -> usize {
-    let mut i = byte_idx.min(s.len());
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
-fn next_boundary(s: &str, byte_idx: usize) -> usize {
-    let mut i = byte_idx.min(s.len());
-    while i < s.len() && !s.is_char_boundary(i) {
-        i += 1;
-    }
-    i
 }
 
 fn find_break(s: &str) -> usize {
@@ -172,43 +153,6 @@ fn find_break(s: &str) -> usize {
 mod tests {
     use super::*;
     use rstest::rstest;
-
-    // ---- safe_boundary ----
-
-    #[test]
-    fn safe_boundary_within_ascii_is_unchanged() {
-        let s = "Turn off the main breaker.";
-        assert_eq!(safe_boundary(s, 10), 10);
-    }
-
-    #[test]
-    fn safe_boundary_clamps_to_string_length() {
-        let s = "short";
-        assert_eq!(safe_boundary(s, 999), s.len());
-    }
-
-    #[test]
-    fn safe_boundary_at_zero_stays_zero() {
-        let s = "anything";
-        assert_eq!(safe_boundary(s, 0), 0);
-    }
-
-    #[test]
-    fn safe_boundary_walks_back_out_of_a_multibyte_char() {
-        // "30°C": byte 0='3', 1='0', 2..4 = the 2-byte '°' (U+00B0), 4='C'.
-        // Byte 3 sits inside '°' and is not a valid boundary.
-        let s = "30\u{b0}C";
-        assert_eq!(s.len(), 5);
-        assert!(!s.is_char_boundary(3));
-        assert_eq!(safe_boundary(s, 3), 2);
-    }
-
-    #[test]
-    fn safe_boundary_already_on_a_multibyte_boundary_is_unchanged() {
-        let s = "30\u{b0}C";
-        assert_eq!(safe_boundary(s, 2), 2);
-        assert_eq!(safe_boundary(s, 4), 4);
-    }
 
     // ---- find_break ----
 
@@ -453,8 +397,7 @@ mod tests {
             .collect();
 
         let err = RetrievedChunk::try_from(point(&fields))
-            .err()
-            .expect("a point with a missing field should be refused");
+            .expect_err("a point with a missing field should be refused");
 
         assert_eq!(err, RetrievedChunkError::MissingField(missing));
     }
@@ -467,8 +410,7 @@ mod tests {
         let fields = payload_with(field, Value::from(-1_i64));
 
         let err = RetrievedChunk::try_from(point(&fields))
-            .err()
-            .expect("a negative number should be refused");
+            .expect_err("a negative number should be refused");
 
         assert_eq!(err, RetrievedChunkError::InvalidNumber { field, value: -1 });
     }
@@ -486,8 +428,7 @@ mod tests {
         let fields = payload_with(field, wrong);
 
         let err = RetrievedChunk::try_from(point(&fields))
-            .err()
-            .expect("a value of the wrong type should be refused");
+            .expect_err("a value of the wrong type should be refused");
 
         assert_eq!(err, RetrievedChunkError::MissingField(field));
     }
