@@ -111,8 +111,8 @@ pub fn bind_warning(addr: &SocketAddr) -> Option<String> {
     } else {
         Some(format!(
             "Warning: {addr} can be reached from other machines, and there is no login. \
-             Anyone who can open the page can ask questions, which uses your Azure OpenAI \
-             tokens. Use --bind 127.0.0.1:3000 to keep it on this machine."
+             Anyone who can open the page can ask questions, and with Azure OpenAI each \
+             question costs tokens. Use --bind 127.0.0.1:3000 to keep it on this machine."
         ))
     }
 }
@@ -555,6 +555,9 @@ mod tests {
         assert_eq!(content_type.as_deref(), Some("text/html; charset=utf-8"));
         assert!(body.contains("Run checks"), "got: {body}");
         assert!(!body.contains(r#"class="badge"#), "a check ran: {body}");
+        // The models can be in Azure or on the user's own server, and the page is the same.
+        assert!(body.contains("requests to the models"), "got: {body}");
+        assert!(!body.contains("Azure"), "got: {body}");
     }
 
     async fn run_checks(htmx: bool) -> (StatusCode, String) {
@@ -668,6 +671,11 @@ mod tests {
         assert!(warning.starts_with("Warning: "), "got: {warning}");
         assert!(warning.contains(&addr.to_string()), "got: {warning}");
         assert!(warning.contains("no login"), "got: {warning}");
+        // A local model costs nothing, so tokens are only named together with Azure.
+        assert!(
+            warning.contains("with Azure OpenAI each question costs tokens"),
+            "got: {warning}"
+        );
         assert!(warning.contains("--bind 127.0.0.1:3000"), "got: {warning}");
     }
 

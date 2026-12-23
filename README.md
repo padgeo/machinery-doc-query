@@ -1,6 +1,6 @@
 # machinery-doc-query
 
-Search machinery manuals in plain language. `ingest` reads a folder of PDFs into a local Qdrant database, and `query` answers a question with the steps of the procedure, the warnings that belong to each step and the pages they come from. `serve` does the same in a web page.
+Search machinery manuals in plain language. `ingest` reads a folder of PDFs into a local Qdrant database, and `query` answers a question with the steps of the procedure, the warnings that belong to each step and the pages they come from. `serve` does the same in a web page. The models run in Azure OpenAI, or [for free on your own machine](#running-it-with-a-free-local-model).
 
 ## Asking a question
 
@@ -38,9 +38,10 @@ Sources:
 |---|---|
 | `--top-k N` | How many passages are retrieved and sent to the model (default 5). |
 | `--retrieval-only` | Prints the ranked passages instead of an answer, and makes no chat request. For debugging, and to see what was retrieved. |
+| `--provider-kind local` | Your own model server instead of Azure: see [Running it with a free local model](#running-it-with-a-free-local-model). |
 | `--provider-kind hash` | The offline test provider. It has no chat model, so `query` prints the ranked passages and adds a one-line note on stderr. Use the same provider for `ingest` and `query`. |
 
-The chat deployment is set with `--chat-deployment` (`AZURE_OPENAI_CHAT_DEPLOYMENT`). It has to support structured outputs (`gpt-4o` 2024-08-06 or newer, `gpt-4.1` or the `gpt-5` family) and the API version has to be `2024-08-01-preview` or newer, which is the default. The request timeout and the number of attempts (`--request-timeout-secs`, `--max-attempts`) apply to chat requests as well as to embeddings. `--help` and `doctor` never show the keys, even when they are set in the environment.
+With Azure, the chat deployment is set with `--chat-deployment` (`AZURE_OPENAI_CHAT_DEPLOYMENT`). It has to support structured outputs (`gpt-4o` 2024-08-06 or newer, `gpt-4.1` or the `gpt-5` family) and the API version has to be `2024-08-01-preview` or newer, which is the default. The request timeout and the number of attempts (`--request-timeout-secs`, `--max-attempts`) apply to chat requests as well as to embeddings. `--help` and `doctor` never show the keys, even when they are set in the environment.
 
 ### Limits of the answers
 
@@ -50,6 +51,95 @@ The chat deployment is set with `--chat-deployment` (`AZURE_OPENAI_CHAT_DEPLOYME
 - A passage can end in the middle of a warning. The rest is taken from the passage that follows it, but only if that one was retrieved too; otherwise the warning is shown cut off. It can also stay cut off with a very small `--chunk-size`, or a `--chunk-overlap` of 1 to 15.
 - A model can cite the wrong passage. The program drops numbers that point at no passage (a step left with none is marked `[no source]`), but it cannot tell whether a number that points at a passage is the right one.
 
+## Running it with a free local model
+
+You can run the whole program without Azure: a model server on your own machine makes the embeddings and writes the answers. It costs nothing per question, and your manuals and questions stay on your machine. The price is speed and memory, and answers that need more checking.
+
+Any server with an OpenAI-compatible API works, as long as its chat model can follow a JSON schema. This setup was tested on Linux, on a laptop with 60 GB of memory and integrated AMD graphics:
+
+| Part | What it does | Size |
+|---|---|---|
+| [llama.cpp](https://github.com/ggml-org/llama.cpp/releases) (build b13368) | Runs a model. Take the build for your graphics card; the Vulkan one works with most. | |
+| [llama-swap](https://github.com/mostlygeek/llama-swap/releases) (v286) | One address for both models. It starts a model when a request names it. | |
+| [Qwen3.6-35B-A3B](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF), `UD-Q4_K_M` | Writes the answers. | 22 GB, and about 23 GB of memory |
+| [Qwen3-Embedding-0.6B](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF), `Q8_0` | Makes the embeddings. | 0.6 GB |
+
+With less memory, use a smaller chat model and expect weaker answers. For embeddings, stay with the Qwen3-Embedding family: the program puts the instruction those models expect in front of every question.
+
+### Setting up the server
+
+1. Unpack llama.cpp into `~/local-ai/llama.cpp` and llama-swap into `~/local-ai/llama-swap`, so that `~/local-ai/llama.cpp/llama-server` and `~/local-ai/llama-swap/llama-swap` exist.
+
+2. Download the two models. If a download stops, run the same command again and it goes on where it was:
+
+   ```bash
+   mkdir -p ~/local-ai/models && cd ~/local-ai/models
+   curl -fL -C - -O https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/resolve/main/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf
+   curl -fL -C - -O https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF/resolve/main/Qwen3-Embedding-0.6B-Q8_0.gguf
+   ```
+
+3. Save this as `~/local-ai/config.yaml`:
+
+   ```yaml
+   healthCheckTimeout: 300
+   macros:
+     server: ${env.HOME}/local-ai/llama.cpp/llama-server --host 127.0.0.1 --port ${PORT}
+     models: ${env.HOME}/local-ai/models
+   models:
+     qwen-general:
+       # Thinking is off: with it on, an answer takes far longer.
+       cmd: >
+         ${server} -m ${models}/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf
+         -ngl 99 -c 16384 -np 1 --jinja --reasoning-budget 0
+       # Gives its memory back after 10 idle minutes.
+       ttl: 600
+     qwen3-embedding-0.6b:
+       cmd: >
+         ${server} -m ${models}/Qwen3-Embedding-0.6B-Q8_0.gguf
+         --embedding --pooling last -ngl 99 -c 8192 -b 4096 -ub 4096
+       ttl: 600
+   groups:
+     # Both may be loaded together: a question needs one after the other.
+     machinery:
+       swap: false
+       members: [qwen-general, qwen3-embedding-0.6b]
+   ```
+
+4. Start it, and leave it running:
+
+   ```bash
+   ~/local-ai/llama-swap/llama-swap -config ~/local-ai/config.yaml -listen 127.0.0.1:8080
+   ```
+
+   Keep it on `127.0.0.1`: this server asks for no key.
+
+### Using it
+
+Change these lines in your `.env`. Change them where they stand and do not add them a second time, because the first line with a name counts:
+
+```bash
+EMBEDDING_PROVIDER=local
+EMBEDDING_DIMENSIONS=1024
+QDRANT_COLLECTION=machinery_docs_local
+LOCAL_AI_URL=http://127.0.0.1:8080/v1
+LOCAL_EMBEDDING_MODEL=qwen3-embedding-0.6b
+LOCAL_CHAT_MODEL=qwen-general
+```
+
+Then check the setup, and ingest and ask as usual:
+
+```bash
+machinery-doc-query doctor
+machinery-doc-query ingest --input-dir ./manuals
+machinery-doc-query query "How do I drain the boiler?"
+```
+
+- **Ingest again after switching.** Vectors from different embedding models cannot be compared, so give each model a collection of its own, as above. To go back to Azure, set the first three lines back; its collection is still there.
+- **`doctor` warns about the collection the first time**, because nothing has been ingested into it yet.
+- **The first question is slow.** On the laptop above it took about 50 seconds, because the chat model has to load, and later ones 6 to 45. The web page gives up after 90 seconds: raise that with `serve --web-timeout-secs` on a slower machine. For the command line, `EMBEDDING_REQUEST_TIMEOUT_SECS` is the limit of one request (120).
+- **Check the answers more closely.** In our tests this model often copied step numbers from the manual that did not fit its own steps, and once added words of its own to a warning. Both are marked `[check the manual]`, but a mark cannot catch every mistake.
+- **If something does not work,** run `doctor` first. It tells you which setting to look at. `curl http://127.0.0.1:8080/v1/models` lists the model names the server knows; they have to be the ones in `.env`.
+
 ## Web interface
 
 `serve` starts a small web server with the same settings as `query`, and you ask in the browser:
@@ -58,7 +148,7 @@ The chat deployment is set with `--chat-deployment` (`AZURE_OPENAI_CHAT_DEPLOYME
 machinery-doc-query serve --docs-dir ./manuals
 ```
 
-Then open <http://127.0.0.1:3000>. The answer shows the steps with each warning in a box under its step, and the sources. With `--docs-dir` (the folder you ingested), every source is a link that opens the PDF at the cited page in a new tab. Tick **Passages only** to see what was retrieved instead of an answer. **Add manuals** takes PDFs from your computer and ingests them into the same collection, so you can ask about them straight away (see below). The **Status** page runs the `doctor` checks when you press **Run checks**; it never runs them on its own, because they send real requests to Azure. Stop the server with Ctrl-C.
+Then open <http://127.0.0.1:3000>. The answer shows the steps with each warning in a box under its step, and the sources. With `--docs-dir` (the folder you ingested), every source is a link that opens the PDF at the cited page in a new tab. Tick **Passages only** to see what was retrieved instead of an answer. **Add manuals** takes PDFs from your computer and ingests them into the same collection, so you can ask about them straight away (see below). The **Status** page runs the `doctor` checks when you press **Run checks**; it never runs them on its own, because they send real requests to the models. Stop the server with Ctrl-C.
 
 ![The ask page with an answer: two steps, the warning of each step in a box under it, and the cited pages as links](docs/images/web-answer.png)
 
@@ -87,7 +177,7 @@ Then open <http://127.0.0.1:3000>. The answer shows the steps with each warning 
   - One upload holds at most 100 MB, and one runs at a time.
   - A file with the name of one already there replaces it and is ingested again in place. If the new version has fewer passages than the old one, the old extra passages stay in Qdrant, as with `ingest`; run `ingest --recreate-collection` to clear them.
   - With no login, anyone who can open the page can add manuals, and with Azure every upload costs tokens: one more reason to keep the default address.
-- **Settings are checked at startup.** A missing setting or a stopped Qdrant fails the same way it does for `query`, before anything listens. The server needs the chat deployment even if you only use **Passages only**.
+- **Settings are checked at startup.** A missing setting or a stopped Qdrant fails the same way it does for `query`, before anything listens. The server needs the chat deployment (or the local chat model) even if you only use **Passages only**.
 - **Logs.** `RUST_LOG=info` adds a line on stderr for every request, with its method, path, status and time. The questions themselves are not logged. A question that fails is logged at error level with its causes, and is shown in the page as well.
 - **No internet needed.** htmx 2.0.11 is built into the binary (`assets/htmx.min.js`), so the page makes no requests to anyone else. It also works without JavaScript: the whole page reloads with the answer instead.
 
@@ -97,7 +187,7 @@ Then open <http://127.0.0.1:3000>. The answer shows the steps with each warning 
 
 - **Extraction is bounded.** At most one PDF per CPU core is parsed at a time, so memory and thread count stay flat however many PDFs a directory holds. On a 24-core machine, 240 synthetic 4.5 MB PDFs took 0.8 s and 348 MB with the limit, against 1.1 s and 1.3 GB without it, and the extracted text was identical.
 - **Embedding and storing are batched.** Chunks are embedded and upserted `--batch-size` at a time (default 96), so only one batch of vectors is in memory and a failure keeps everything stored before it. Re-running `ingest` is safe: point IDs are derived from the file and chunk index, so existing points are updated in place.
-- **Embedding requests are bounded and retried.** Each request to Azure OpenAI has a 2 minute timeout (`--request-timeout-secs`, `EMBEDDING_REQUEST_TIMEOUT_SECS`). The OpenAI client already retries 429, 5xx and connection errors (3 retries with backoff, honouring `Retry-After`). The provider adds up to 5 attempts (`--max-attempts`, `EMBEDDING_MAX_ATTEMPTS`) for what the client leaves alone: timeouts and other transport errors, such as a connection dropped mid-response. Errors that a retry cannot fix (400, 401, ...) fail straight away.
+- **Embedding requests are bounded and retried.** Each request to a model has a 2 minute timeout (`--request-timeout-secs`, `EMBEDDING_REQUEST_TIMEOUT_SECS`). The OpenAI client already retries 429, 5xx and connection errors (3 retries with backoff, honouring `Retry-After`). The provider adds up to 5 attempts (`--max-attempts`, `EMBEDDING_MAX_ATTEMPTS`) for what the client leaves alone: timeouts and other transport errors, such as a connection dropped mid-response. Errors that a retry cannot fix (400, 401, ...) fail straight away.
 - **`--recreate-collection` survives a failing provider.** The first batch is embedded before the old collection is deleted, so a bad key or an outage leaves the old collection intact.
 - **A bad file doesn't stop the run.** Every PDF ends up as succeeded, skipped (no extractable text) or failed. The exit code is 1 only when nothing was ingested.
 

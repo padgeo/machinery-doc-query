@@ -82,7 +82,7 @@ enum Commands {
         #[command(flatten)]
         connection: ConnectionArgs,
     },
-    /// Check the settings, Qdrant and Azure OpenAI, and say what to fix. The keys are hidden.
+    /// Check the settings, Qdrant and the models, and say what to fix. The keys are hidden.
     Doctor {
         #[command(flatten)]
         connection: ConnectionArgs,
